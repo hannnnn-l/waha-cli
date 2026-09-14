@@ -111,9 +111,19 @@ class SaveMediaTests(unittest.TestCase):
         self.assertEqual([c["path"] for c in transport.calls if c["route"] == "files.get"], ["/api/files/" + IMAGE])
         self.assertEqual(os.listdir(self.dir), [])
 
-    def test_missing_directory_fails_before_any_request(self):
-        code, _, err, transport, _ = run_cli(["messages", "list", GROUP, "--save-media", "/nonexistent/dir"], FakeWaha())
-        self.assertEqual(code, 8)
+    def test_missing_directory_is_created(self):
+        target = os.path.join(self.dir, "chat", "1")
+        code, _, err, _, _ = run_cli(["messages", "list", GROUP, "--save-media", target, "--no-names"],
+                                     FakeWaha(files={IMAGE: b"jpeg"}))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(os.listdir(target), ["AAA0000000000005.jpeg"])
+
+    def test_uncreatable_directory_fails_before_any_request(self):
+        blocker = os.path.join(self.dir, "file")
+        open(blocker, "wb").close()
+        code, _, err, transport, _ = run_cli(["messages", "list", GROUP, "--save-media", os.path.join(blocker, "sub")],
+                                             FakeWaha())
+        self.assertEqual(code, 8, err)
         self.assertEqual(transport.calls, [])
 
 
@@ -173,11 +183,14 @@ class AttachmentTests(unittest.TestCase):
         self.assertEqual(code, 7, err)
         self.assertIn("no media", err)
 
-    def test_missing_output_directory_fails_before_any_request(self):
-        code, _, _, transport, _ = run_cli(["attachment", "AAA0000000000005", "--chat", GROUP,
-                                            "-o", "/nonexistent/dir/x.jpg"], FakeWaha())
-        self.assertEqual(code, 8)
-        self.assertEqual(transport.calls, [])
+    def test_missing_output_directory_is_created(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for output, expected in ((os.path.join(tmp, "a", "x.jpg"), os.path.join(tmp, "a", "x.jpg")),
+                                     (os.path.join(tmp, "b") + os.sep, os.path.join(tmp, "b", "AAA0000000000005.jpeg"))):
+                code, out, err, _, _ = run_cli(["attachment", "AAA0000000000005", "--chat", GROUP, "-o", output],
+                                               FakeWaha(files={IMAGE: b"jpeg"}))
+                self.assertEqual(code, 0, err)
+                self.assertEqual(json.loads(out)["media"]["saved"], expected)
 
 
 if __name__ == "__main__":

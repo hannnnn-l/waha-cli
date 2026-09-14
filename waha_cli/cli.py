@@ -204,6 +204,13 @@ def _save_media(ctx, msg, dest):
     return True
 
 
+def _make_dir(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        raise CliError(f"cannot create directory {path}: {exc.strerror or exc}", EXIT_IO)
+
+
 def _media_of(message):
     if not isinstance(message.get("media"), dict):
         message["media"] = {}
@@ -276,8 +283,8 @@ def cmd_messages_list(ctx, args):
     session = _session(args)
     chat = args.chat_id if args.chat_id == "all" else _checked("chatId", args.chat_id)
     _page_args(args)
-    if args.save_media and not os.path.isdir(args.save_media):
-        raise CliError(f"--save-media directory does not exist: {args.save_media}", EXIT_IO)
+    if args.save_media:
+        _make_dir(args.save_media)
     until = args.until
     if until is None and paging.needs_paging(args.limit, args.all_pages, ctx.page_size):
         # Pin the upper bound so messages arriving while paging don't shift the offsets.
@@ -415,9 +422,7 @@ def cmd_attachment(ctx, args):
     session = _session(args)
     _checked("messageId", args.message_id)
     chat = _resolve_chat(args)
-    out_dir = os.path.dirname(os.path.abspath(args.output))
-    if not os.path.isdir(out_dir):
-        raise CliError(f"output directory does not exist: {out_dir}", EXIT_IO)
+    _make_dir(args.output if args.output.endswith(os.sep) else os.path.dirname(os.path.abspath(args.output)))
     msg = _fetch_in_chat(ctx, session, chat, args)
     if not isinstance(msg, dict) or not msg.get("hasMedia"):
         raise CliError("message has no media", EXIT_MEDIA, messageId=args.message_id)
