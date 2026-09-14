@@ -215,7 +215,10 @@ def _fetch_listing_media(ctx, session, messages, args):
                 _media_of(m)["fetch"] = "skipped"
                 summary["skipped"] += 1
                 continue
-            fresh = fetch_message(ctx, session, chat_id, mid, args, download=True)
+            try:
+                fresh = fetch_message(ctx, session, chat_id, mid, args, download=True)
+            except (HttpError, NetworkError) as exc:
+                fresh = {"media": {**_media_of(m), "url": None, "error": {"message": str(exc)}}}
             fresh_media = (fresh or {}).get("media") or {}
             m["media"] = fresh_media
             if isinstance(fresh, dict) and "replyTo" in fresh:
@@ -538,6 +541,10 @@ def _render(data, kind, args):
         return output.human_table(data, ["id", "role", "pn"])
     if kind == "lids":
         return output.human_table(data, ["lid", "pn"])
+    if kind == "labels":
+        return output.human_table(data, ["id", "name", "colorHex"])
+    if kind == "ids":
+        return output.human_table(data, ["id"])
     return output.human_generic(data)
 
 
@@ -575,5 +582,7 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=No
         return fail(str(exc), exc.code, **exc.extra)
     except OSError as exc:
         return fail(f"I/O error: {exc.strerror or type(exc).__name__}", EXIT_IO)
+    except Exception as exc:  # no traceback: keep unexpected data out of logs
+        return fail(f"internal error: {type(exc).__name__}: {exc}", 1)
     print(redactor.text(_render(redactor.data(data), kind, args)), file=stdout)
     return 0

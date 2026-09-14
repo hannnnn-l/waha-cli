@@ -117,6 +117,21 @@ class DownloadMediaIsAlwaysExplicit(unittest.TestCase):
         self.assertEqual(data[0]["media"]["error"], {"message": "Error: 13 INTERNAL: download failed with status code 403", "code": 13})
         self.assertIn("consecutive media errors", err)
 
+    def test_listing_media_http_error_counts_as_media_error(self):
+        listing = [message(n, "image/jpeg") for n in range(1, 4)]
+
+        def handler(route, path, query):
+            if route == "chats.messages":
+                return 200, listing
+            if route == "sessions.get":
+                return 200, {"status": "WORKING", "me": {}}
+            return 500, {"message": "boom"}
+
+        code, out, err, transport, _ = run_cli(["messages", "list", CHAT, "--download-media"], handler)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(transport.routes().count("chats.message"), 2)  # no retry of a CDN-capable request
+        self.assertEqual([m["media"]["fetch"] for m in json.loads(out)], ["error", "error", "skipped"])
+
     def test_listing_media_stops_immediately_on_463(self):
         listing = [message(n, "image/jpeg") for n in range(1, 4)]
 

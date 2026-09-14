@@ -87,10 +87,17 @@ class ReadOnlyClient:
     # Requests -----------------------------------------------------------
     def get_json(self, segments, query=None):
         resp, checked = self._send(self.url(segments, query))
+        chunks, size = [], 0
         try:
-            body = resp.read(MAX_JSON_BYTES + 1)
+            while size <= MAX_JSON_BYTES:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                size += len(chunk)
         finally:
             resp.close()
+        body = b"".join(chunks)
         if len(body) > MAX_JSON_BYTES:
             raise HttpError(resp.status, checked.route.id, "response too large")
         try:
