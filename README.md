@@ -149,7 +149,7 @@ Every message request sends `downloadMedia=true`, which is also WAHA's default h
 | `error` | `{"message", "code"?}` when WAHA couldn't get the file (e.g. old media where the CDN returns 403), or when saving failed |
 | `saved` | the local path, with `--save-media` or `attachment` |
 
-**Saving.** `messages list ... --save-media DIR` saves every listed attachment into an existing directory. `attachment MESSAGE_ID -o PATH|DIR` saves one. Both fetch the path from `media.url` (`GET /api/files/<session>/<file>` on the loopback origin, with the read-only key) and replace any file with the same name. A message whose file can't be fetched or saved gets `media.error`, and the listing carries on. A `{"saveMedia": {"saved", "errors"}}` summary goes to stderr. `attachment` prints `{"id", "chatId", "media"}`, or exits 7 with the same fields when the file couldn't be saved.
+**Saving.** `messages list ... --save-media DIR` saves every listed attachment into DIR, creating it if needed. `attachment MESSAGE_ID -o PATH|DIR` saves one; missing parent directories are created, and a trailing `/` marks a directory. Both fetch the path from `media.url` (`GET /api/files/<session>/<file>` on the loopback origin, with the read-only key) and replace any file with the same name. A message whose file can't be fetched or saved gets `media.error`, and the listing carries on. A `{"saveMedia": {"saved", "errors"}}` summary goes to stderr. `attachment` prints `{"id", "chatId", "media"}`, or exits 7 with the same fields when the file couldn't be saved.
 
 ```bash
 mkdir -p /tmp/wa-files
