@@ -11,8 +11,9 @@ All of them are `Action.Read`/`Action.List`/server `Retrieve` in WAHA's CASL
 policies and read from WAHA's own store, with these WAHA-internal notes:
   * chats / groups reads go through GOWS's group cache, which refreshes the
     joined-groups list from WhatsApp at most once per 24 h when stale.
-  * message reads with downloadMedia=true (single-message route only) make
-    WAHA fetch a missing attachment from WhatsApp's CDN. Han allows this.
+  * message reads always carry downloadMedia=true (WAHA's own default here):
+    WAHA serves stored attachments and fetches missing ones from WhatsApp's
+    CDN. Han allows this.
 
 Deliberately NOT allowlisted:
   /api/{s}/auth/*, /api/screenshot           pairing, QR, passkey, screenshot
@@ -69,7 +70,6 @@ _GROUP_ID_RE = re.compile(r"^[0-9-]{1,64}@g\.us$")
 _PHONE_RE = re.compile(r"^[0-9]{5,20}$")
 _LABEL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _FILE_RE = re.compile(r"^[A-Za-z0-9-]{1,128}\.[A-Za-z0-9_-]{1,32}$")
-_MIMETYPE_PREFIX_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+/-]{0,99}$")
 _INT_RE = re.compile(r"^[0-9]{1,12}$")
 
 
@@ -107,11 +107,6 @@ def q_one_of(*values):
     return lambda v: v in allowed
 
 
-def q_mimetype_prefixes(v):
-    items = v.split(",")
-    return 0 < len(items) <= 20 and all(_MIMETYPE_PREFIX_RE.match(i) for i in items)
-
-
 Q_BOOL = q_one_of("true", "false")
 Q_ORDER = q_one_of("asc", "desc")
 PAGE = {"limit": q_int(1, 1000), "offset": q_int(0, 10_000_000)}
@@ -126,8 +121,6 @@ class Route:
     # parameter -> allowed values; the parameter MUST be present with one of them
     required: Dict[str, FrozenSet[str]] = field(default_factory=dict)
     binary: bool = False
-    # True when a request on this route may make WAHA fetch from WhatsApp's CDN
-    may_fetch_media: Callable[[Dict[str, str]], bool] = field(default=lambda q: False)
 
 
 ROUTES: Tuple[Route, ...] = (
@@ -141,8 +134,7 @@ ROUTES: Tuple[Route, ...] = (
         ("api", ":session", "chats"),
         {**PAGE, "sortBy": q_one_of("conversationTimestamp", "id", "name"), "sortOrder": Q_ORDER, "merge": Q_BOOL},
     ),
-    # Listing never asks WAHA to download: WAHA would fetch every missing file
-    # in parallel. Media for listings is fetched one message at a time instead.
+    # Message reads always send downloadMedia=true: media.url then points at the stored file.
     Route(
         "chats.messages",
         ("api", ":session", "chats", ":chatIdOrAll", "messages"),
@@ -151,20 +143,19 @@ ROUTES: Tuple[Route, ...] = (
             "sortBy": q_one_of("timestamp", "messageTimestamp"),
             "sortOrder": Q_ORDER,
             "merge": Q_BOOL,
-            "downloadMedia": q_one_of("false"),
+            "downloadMedia": q_one_of("true"),
             "filter.timestamp.gte": q_int(0, MAX_TIMESTAMP),
             "filter.timestamp.lte": q_int(0, MAX_TIMESTAMP),
             "filter.fromMe": Q_BOOL,
             "filter.ack": q_one_of("ERROR", "PENDING", "SERVER", "DEVICE", "READ", "PLAYED"),
         },
-        required={"downloadMedia": frozenset({"false"}), "limit": frozenset()},
+        required={"downloadMedia": frozenset({"true"}), "limit": frozenset()},
     ),
     Route(
         "chats.message",
         ("api", ":session", "chats", ":chatId", "messages", ":messageId"),
-        {"downloadMedia": Q_BOOL, "downloadMediaMimetypes": q_mimetype_prefixes, "merge": Q_BOOL},
-        required={"downloadMedia": frozenset({"true", "false"})},
-        may_fetch_media=lambda q: q.get("downloadMedia") == "true",
+        {"downloadMedia": q_one_of("true"), "merge": Q_BOOL},
+        required={"downloadMedia": frozenset({"true"})},
     ),
     Route(
         "contacts.list",
@@ -186,7 +177,7 @@ ROUTES: Tuple[Route, ...] = (
     Route("labels.chats", ("api", ":session", "labels", ":labelId", "chats")),
     Route("lids.list", ("api", ":session", "lids"), dict(PAGE)),
     Route("lids.count", ("api", ":session", "lids", "count")),
-    # Serves files WAHA already stored; never triggers a WhatsApp download.
+    # Serves files WAHA already stored (the path of media.url); never triggers a WhatsApp download.
     Route("files.get", ("api", "files", ":session", ":file"), binary=True),
 )
 

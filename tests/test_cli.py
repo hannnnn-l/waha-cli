@@ -28,40 +28,37 @@ def message(n, media_type=None, chat=CHAT, url=None):
     return msg
 
 
-class DownloadMediaIsAlwaysExplicit(unittest.TestCase):
-    def assert_message_requests_explicit(self, transport):
-        seen = 0
-        for call in transport.calls:
-            if call["route"] in ("chats.messages", "chats.message"):
-                seen += 1
-                self.assertIn(call["query"].get("downloadMedia"), ("true", "false"), call["target"])
-        return seen
-
-    def test_listing_defaults_to_false(self):
-        for argv in (
-            ["messages", "list", CHAT],
-            ["messages", "list", "all", "--since", "7d", "--limit", "3"],
-            ["messages", "list", GROUP, "--until", "2026-09-01", "--not-from-me", "--ack", "READ", "--no-merge"],
-        ):
-            with self.subTest(argv):
-                code, out, err, transport, _ = run_cli(argv, lambda r, p, q: (200, [message(1, "image/jpeg")]))
-                self.assertEqual(code, 0, err)
-                self.assertEqual(self.assert_message_requests_explicit(transport), 1)
-                self.assertEqual(transport.calls[0]["query"]["downloadMedia"], "false")
-
-    def test_single_message_false_by_default_true_with_opt_in(self):
+class DownloadMediaAlwaysTrue(unittest.TestCase):
+    def test_every_message_request_sends_download_media_true(self):
         mid = f"false_{CHAT}_3EB0000000000000000A"
-        code, _, err, transport, _ = run_cli(["messages", "get", mid], lambda r, p, q: (200, message(10)))
-        self.assertEqual(code, 0, err)
-        self.assertEqual(transport.calls[0]["query"], {"downloadMedia": "false"})
+        url = f"{CAPABILITY_BASE}/api/files/default/3EB0000000000000000A.jpeg"
 
-        code, _, err, transport, _ = run_cli(
-            ["messages", "get", mid, "--download-media", "--media-types", "image/,application/pdf"],
-            lambda r, p, q: (200, message(10)),
-        )
-        self.assertEqual(code, 0, err)
-        self.assertEqual(transport.calls[0]["query"]["downloadMedia"], "true")
-        self.assertEqual(transport.calls[0]["query"]["downloadMediaMimetypes"], "image/,application/pdf")
+        def handler(route, path, query):
+            if route == "chats.messages":
+                return 200, [message(1, "image/jpeg", url=url)] if query.get("offset", "0") == "0" else []
+            if route == "chats.message":
+                return 200, message(10, "image/jpeg", url=url)
+            return 200, b"jpeg" if route == "files.get" else []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for argv in (
+                ["messages", "list", CHAT],
+                ["messages", "list", "all", "--since", "7d", "--limit", "3"],
+                ["messages", "list", GROUP, "--until", "2026-09-01", "--not-from-me", "--ack", "READ", "--no-merge"],
+                ["messages", "list", "all", "--all-pages", "--save-media", tmp],
+                ["messages", "get", mid],
+                ["messages", "get", "3EB0000000000000000A", "--chat", CHAT, "--no-merge"],
+                ["attachment", mid, "-o", tmp],
+            ):
+                with self.subTest(argv):
+                    code, out, err, transport, _ = run_cli(argv, handler)
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn("waha-mcp.example.test", out + err)
+                    calls = [c for c in transport.calls if c["route"] in ("chats.messages", "chats.message")]
+                    self.assertTrue(calls)
+                    for call in calls:
+                        self.assertEqual(call["query"]["downloadMedia"], "true", call["target"])
+                        self.assertNotIn("downloadMediaMimetypes", call["query"])
 
     def test_raw_message_id_needs_chat(self):
         code, _, err, transport, _ = run_cli(["messages", "get", "3EB0000000000000000A"])
@@ -71,192 +68,6 @@ class DownloadMediaIsAlwaysExplicit(unittest.TestCase):
                                              lambda r, p, q: (200, message(10)))
         self.assertEqual(code, 0, err)
         self.assertEqual(transport.calls[0]["path"], f"/api/default/chats/{CHAT}/messages/3EB0000000000000000A")
-
-    def test_listing_with_download_media_fetches_one_by_one_paced(self):
-        listing = [message(1, "image/jpeg"), message(2), message(3, "application/pdf"), message(4, "video/mp4")]
-
-        def handler(route, path, query):
-            if route == "chats.messages":
-                return 200, listing
-            if route == "sessions.get":
-                return 200, {"name": "default", "status": "WORKING", "me": {"messageCapping": None}}
-            if route == "chats.message":
-                n = int(path.rsplit("_", 1)[1][4:], 16)
-                return 200, message(n, "image/jpeg", url=f"{CAPABILITY_BASE}/api/files/default/3EB0{n:016X}.jpeg")
-            raise AssertionError(route)
-
-        code, out, err, transport, clock = run_cli(
-            ["messages", "list", CHAT, "--download-media", "--media-types", "image/,video/", "--no-names"], handler
-        )
-        self.assertEqual(code, 0, err)
-        self.assertEqual(transport.routes(), ["chats.messages", "sessions.get", "chats.message", "chats.message"])
-        self.assertEqual(transport.calls[0]["query"]["downloadMedia"], "false")
-        self.assertTrue(all(c["query"]["downloadMedia"] == "true" for c in transport.calls[2:]))
-        # fake clock, requests take 0 s: 0.25 s before the preflight, 2 s before each CDN-capable request
-        self.assertEqual(clock.sleeps, [0.25, 2.0, 2.0])
-        data = json.loads(out)
-        self.assertEqual([m["media"].get("fetch") if m["media"] else None for m in data], ["ok", None, "filtered", "ok"])
-        self.assertEqual(data[0]["media"]["url"], "files/default/3EB00000000000000001.jpeg")
-        self.assertNotIn("_data", data[0])
-        self.assertIn('"mediaFetch"', err)
-
-    def test_listing_media_stops_after_repeated_errors(self):
-        listing = [message(n, "image/jpeg") for n in range(1, 6)]
-        error = {"details": "Error: 13 INTERNAL: download failed with status code 403\n    at stack", "code": 13}
-
-        def handler(route, path, query):
-            if route == "chats.messages":
-                return 200, listing
-            if route == "sessions.get":
-                return 200, {"status": "WORKING", "me": {}}
-            return 200, {**message(1, "image/jpeg"), "media": {"url": None, "mimetype": "image/jpeg", "error": error}}
-
-        code, out, err, transport, _ = run_cli(["messages", "list", CHAT, "--download-media"], handler)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(transport.routes().count("chats.message"), 2)
-        data = json.loads(out)
-        self.assertEqual([m["media"]["fetch"] for m in data], ["error", "error", "skipped", "skipped", "skipped"])
-        self.assertEqual(data[0]["media"]["error"], {"message": "Error: 13 INTERNAL: download failed with status code 403", "code": 13})
-        self.assertIn("consecutive media errors", err)
-
-    def test_listing_media_http_error_counts_as_media_error(self):
-        listing = [message(n, "image/jpeg") for n in range(1, 4)]
-
-        def handler(route, path, query):
-            if route == "chats.messages":
-                return 200, listing
-            if route == "sessions.get":
-                return 200, {"status": "WORKING", "me": {}}
-            return 500, {"message": "boom"}
-
-        code, out, err, transport, _ = run_cli(["messages", "list", CHAT, "--download-media"], handler)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(transport.routes().count("chats.message"), 2)  # no retry of a CDN-capable request
-        self.assertEqual([m["media"]["fetch"] for m in json.loads(out)], ["error", "error", "skipped"])
-
-    def test_listing_media_stops_immediately_on_463(self):
-        listing = [message(n, "image/jpeg") for n in range(1, 4)]
-
-        def handler(route, path, query):
-            if route == "chats.messages":
-                return 200, listing
-            if route == "sessions.get":
-                return 200, {"status": "WORKING", "me": {}}
-            return 200, {"media": {"url": None, "error": {"details": "Error: server returned error 463"}}}
-
-        code, out, err, transport, _ = run_cli(["messages", "list", CHAT, "--download-media", "--max-media-errors", "5"], handler)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(transport.routes().count("chats.message"), 1)
-
-    def test_listing_media_preflight_refuses_restricted_account(self):
-        for info in (
-            {"status": "STARTING", "me": {}},
-            {"status": "WORKING", "me": {"messageCapping": {"cappingStatus": "CAPPED"}}},
-            {"status": "WORKING", "me": {"reachoutTimelock": {"isActive": True}}},
-        ):
-            with self.subTest(info):
-                def handler(route, path, query, info=info):
-                    return (200, [message(1, "image/jpeg")]) if route == "chats.messages" else (200, info)
-
-                code, out, err, transport, _ = run_cli(["messages", "list", CHAT, "--download-media"], handler)
-                self.assertEqual(code, 0, err)
-                self.assertNotIn("chats.message", transport.routes())
-                self.assertEqual(json.loads(out)[0]["media"]["fetch"], "skipped")
-
-
-class AttachmentTests(unittest.TestCase):
-    mid = f"false_{CHAT}_3EB0000000000000000A"
-
-    def test_stored_file_is_used_without_download_media(self):
-        def handler(route, path, query):
-            if route == "chats.message":
-                return 200, message(10, "audio/ogg; codecs=opus")
-            if route == "files.get":
-                return 200, b"OggS-bytes"
-            raise AssertionError(route)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            dest = os.path.join(tmp, "voice.ogg")
-            code, out, err, transport, _ = run_cli(["attachment", self.mid, "-o", dest], handler)
-            self.assertEqual(code, 0, err)
-            with open(dest, "rb") as fh:
-                self.assertEqual(fh.read(), b"OggS-bytes")
-        self.assertEqual(transport.routes(), ["chats.message", "files.get"])
-        self.assertEqual(transport.calls[0]["query"]["downloadMedia"], "false")
-        self.assertEqual(transport.calls[1]["path"], "/api/files/default/3EB0000000000000000A.oga")
-        result = json.loads(out)
-        self.assertEqual(result["source"], "stored")
-        self.assertEqual(result["file"], "files/default/3EB0000000000000000A.oga")
-
-    def test_missing_file_triggers_exactly_one_download_media_request(self):
-        state = {"fetched": False}
-
-        def handler(route, path, query):
-            if route == "chats.message" and query["downloadMedia"] == "false":
-                return 200, message(10, "image/jpeg")
-            if route == "chats.message":
-                state["fetched"] = True
-                return 200, message(10, "image/jpeg", url=f"{CAPABILITY_BASE}/api/files/default/3EB0000000000000000A.jpeg")
-            if route == "files.get":
-                return (200, b"\xff\xd8jpeg") if state["fetched"] else (404, {"message": "Not Found"})
-            raise AssertionError(route)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            code, out, err, transport, _ = run_cli(["attachment", self.mid, "-o", tmp], handler)
-            self.assertEqual(code, 0, err)
-            self.assertTrue(os.path.exists(os.path.join(tmp, "3EB0000000000000000A.jpeg")))
-        self.assertEqual(transport.routes(), ["chats.message", "files.get", "chats.message", "files.get"])
-        self.assertEqual([c["query"].get("downloadMedia") for c in transport.calls if c["route"] == "chats.message"],
-                         ["false", "true"])
-        self.assertEqual(json.loads(out)["source"], "downloadMedia")
-        self.assertNotIn("f-0123456789abcdef", out + err)
-
-    def test_media_error_is_reported_without_retry(self):
-        def handler(route, path, query):
-            if route == "chats.message" and query["downloadMedia"] == "false":
-                return 200, message(10, "image/jpeg")
-            if route == "chats.message":
-                return 200, {**message(10, "image/jpeg"), "media": {"url": None, "error": {"details": "Error: 9 FAILED_PRECONDITION: media not available (403)\n at x"}}}
-            return 404, {"message": "Not Found"}
-
-        with tempfile.TemporaryDirectory() as tmp:
-            code, out, err, transport, _ = run_cli(["attachment", self.mid, "-o", os.path.join(tmp, "x.jpg")], handler)
-            self.assertEqual(os.listdir(tmp), [])
-        self.assertEqual(code, 7)
-        self.assertEqual([c["query"].get("downloadMedia") for c in transport.calls if c["route"] == "chats.message"],
-                         ["false", "true"])
-        payload = json.loads(err)["error"]
-        self.assertEqual(payload["mediaError"]["message"], "Error: 9 FAILED_PRECONDITION: media not available (403)")
-
-    def test_stored_only_never_sends_download_media_true(self):
-        def handler(route, path, query):
-            if route == "chats.message":
-                return 200, message(10, "image/jpeg")
-            return 404, {"message": "Not Found"}
-
-        with tempfile.TemporaryDirectory() as tmp:
-            code, out, err, transport, _ = run_cli(["attachment", self.mid, "-o", tmp, "--stored-only"], handler)
-        self.assertEqual(code, 7)
-        self.assertNotIn("true", [c["query"].get("downloadMedia") for c in transport.calls])
-
-    def test_refuses_to_overwrite_before_any_request(self):
-        with tempfile.NamedTemporaryFile() as existing:
-            code, out, err, transport, _ = run_cli(["attachment", self.mid, "-o", existing.name])
-        self.assertEqual(code, 8)
-        self.assertEqual(transport.calls, [])
-
-    def test_unexpected_media_url_is_not_followed(self):
-        def handler(route, path, query):
-            if route == "chats.message" and query["downloadMedia"] == "false":
-                return 200, message(10, "image/jpeg")
-            if route == "chats.message":
-                return 200, message(10, "image/jpeg", url=f"{CAPABILITY_BASE}/api/files/othersession/3EB0.jpeg")
-            return 404, {}
-
-        with tempfile.TemporaryDirectory() as tmp:
-            code, out, err, transport, _ = run_cli(["attachment", self.mid, "-o", tmp], handler)
-        self.assertEqual(code, 7)
-        self.assertNotIn("/api/files/othersession/3EB0.jpeg", [c["path"] for c in transport.calls])
 
 
 class KeyAndRedactionEndToEnd(unittest.TestCase):
@@ -311,7 +122,7 @@ class KeyAndRedactionEndToEnd(unittest.TestCase):
 
 
 class GuaranteesAcrossNewFeatures(unittest.TestCase):
-    """Names, existence checks, paging and --save-media keep the read-only guarantees."""
+    """Names, existence checks, paging, --save-media and attachment keep the read-only guarantees."""
 
     def test_sweep(self):
         from tests.fakes import ALICE_PN, FakeWaha
@@ -322,7 +133,9 @@ class GuaranteesAcrossNewFeatures(unittest.TestCase):
                 ["messages", "list", ALICE_PN, "--limit", "7"],
                 ["messages", "list", "000@c.us"],
                 ["messages", "list", GROUP, "--save-media", tmp],
+                ["-H", "messages", "list", GROUP, "--save-media", tmp],
                 ["messages", "get", "AAA0000000000001", "--chat", ALICE_PN],
+                ["attachment", "AAA0000000000005", "--chat", GROUP, "-o", tmp],
                 ["-H", "messages", "list", "all"],
                 ["contacts", "list", "--all-pages", "--sort-by", "name"],
                 ["contacts", "get", "61400000003@c.us"],
@@ -332,19 +145,16 @@ class GuaranteesAcrossNewFeatures(unittest.TestCase):
             for argv in cases:
                 with self.subTest(argv):
                     waha = FakeWaha(files={"default/AAA0000000000005.jpeg": f"{CAPABILITY_BASE}/x".encode()})
-                    for m in waha.messages:
-                        if m["media"]:
-                            m["media"]["url"] = f"{CAPABILITY_BASE}/api/files/default/leak.jpeg"
                     code, out, err, transport, _ = run_cli(argv, waha, env_extra={"WAHA_CLI_PAGE_SIZE": "3"})
                     self.assertIn(code, (0, 9), err)
                     for call in transport.calls:
                         self.assertEqual(call["headers"]["X-Api-Key"], TEST_KEY)
                         self.assertNotIn(TEST_KEY, call["target"])
                         if call["route"] == "chats.messages":
-                            self.assertEqual(call["query"]["downloadMedia"], "false")
+                            self.assertEqual(call["query"]["downloadMedia"], "true")
                             self.assertLessEqual(int(call["query"]["limit"]), 1000)
                         if call["route"] == "chats.message":
-                            self.assertEqual(call["query"]["downloadMedia"], "false")
+                            self.assertEqual(call["query"]["downloadMedia"], "true")
                     self.assertNotIn(TEST_KEY, out + err)
                     self.assertNotIn("waha-mcp.example.test", out + err)
                     self.assertNotIn("0123456789abcdef0123456789abcdef", out + err)
@@ -359,7 +169,7 @@ class GuaranteesAcrossNewFeatures(unittest.TestCase):
         from tests.fakes import FakeTransport
 
         transport = FakeTransport()
-        client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", None, 0.1, 2.0, 5.0, TEST_KEY),
+        client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", None, 0.1, 5.0, TEST_KEY),
                                 Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
         ctx = Context(client, Redactor([TEST_KEY]), io.StringIO())
         with self.assertRaises(allowlist.GuardError):
@@ -389,7 +199,7 @@ class CommandUrls(unittest.TestCase):
             (["lids", "list", "--limit", "5"], "/api/default/lids?limit=5"),
             (["lids", "count"], "/api/default/lids/count"),
             (["messages", "list", "all", "--since", "1757000000", "--until", "1757900000", "--from-me", "--limit", "4"],
-             "/api/default/chats/all/messages?limit=4&sortBy=timestamp&downloadMedia=false"
+             "/api/default/chats/all/messages?limit=4&sortBy=timestamp&downloadMedia=true"
              "&filter.timestamp.gte=1757000000&filter.timestamp.lte=1757900000&filter.fromMe=true"),
         ]
         for argv, expected in cases:

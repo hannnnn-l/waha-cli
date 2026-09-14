@@ -45,13 +45,10 @@ def _message_line(m):
             tag += " " + _size(media["size"])
         if media.get("url"):
             tag += " " + media["url"]
-        elif media.get("file"):
-            tag += " " + media["file"]
-        if media.get("fetch"):
-            tag += f" ({media['fetch']})"
-        save = media.get("save")
-        if isinstance(save, dict):
-            tag += f" -> {save['path']}" if save.get("status") == "saved" else f" (save: {save.get('status')})"
+        if media.get("saved"):
+            tag += f" -> {media['saved']}"
+        if isinstance(media.get("error"), dict):
+            tag += f" (error: {_one_line(media['error'].get('message'), 80)})"
         parts.append(f"[{tag}]")
     body = m.get("body")
     if body:

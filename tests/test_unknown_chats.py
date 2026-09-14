@@ -93,18 +93,6 @@ class ChatOptionTests(unittest.TestCase):
         code, _, err, _, _ = run_cli(["messages", "get", "NOPE000000000000", "--chat", ALICE_PN], FakeWaha())
         self.assertEqual(code, 4, err)
 
-    def test_download_media_checks_chat_before_any_cdn_capable_request(self):
-        code, _, err, transport, _ = run_cli(
-            ["messages", "get", "AAA0000000000005", "--chat", ALICE_PN, "--download-media"], FakeWaha())
-        self.assertEqual(code, EXIT_NOT_FOUND, err)
-        self.assertEqual([c["query"]["downloadMedia"] for c in transport.calls if c["route"] == "chats.message"], ["false"])
-
-        code, _, err, transport, _ = run_cli(
-            ["messages", "get", "AAA0000000000005", "--chat", GROUP, "--download-media", "--no-names"], FakeWaha())
-        self.assertEqual(code, 0, err)
-        self.assertEqual([c["query"]["downloadMedia"] for c in transport.calls if c["route"] == "chats.message"],
-                         ["false", "true"])
-
     def test_serialized_id_without_chat_is_unchecked(self):
         mid = f"false_{ALICE_LID}_AAA0000000000001"
         code, _, err, transport, _ = run_cli(["messages", "get", mid, "--no-names"], FakeWaha())
@@ -119,15 +107,23 @@ class ChatOptionTests(unittest.TestCase):
             self.assertEqual(os.listdir(tmp), [])
         self.assertEqual(code, EXIT_NOT_FOUND, err)
         self.assertNotIn("files.get", transport.routes())
-        self.assertNotIn("true", [c["query"].get("downloadMedia") for c in transport.calls])
 
     def test_attachment_with_matching_chat(self):
         with tempfile.TemporaryDirectory() as tmp:
             code, out, err, _, _ = run_cli(
-                ["attachment", "AAA0000000000005", "--chat", GROUP, "-o", tmp, "--stored-only"],
+                ["attachment", "AAA0000000000005", "--chat", GROUP, "-o", tmp],
                 FakeWaha(files={"default/AAA0000000000005.jpeg": b"jpeg"}))
             self.assertEqual(code, 0, err)
-            self.assertEqual(json.loads(out)["source"], "stored")
+            self.assertEqual(json.loads(out)["media"]["saved"], os.path.join(tmp, "AAA0000000000005.jpeg"))
+
+    def test_attachment_with_wrong_but_known_chat_saves_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err, transport, _ = run_cli(
+                ["attachment", "AAA0000000000005", "--chat", ALICE_PN, "-o", tmp],
+                FakeWaha(files={"default/AAA0000000000005.jpeg": b"jpeg"}))
+            self.assertEqual(os.listdir(tmp), [])
+        self.assertEqual(code, EXIT_NOT_FOUND, err)
+        self.assertNotIn("files.get", transport.routes())
 
 
 if __name__ == "__main__":

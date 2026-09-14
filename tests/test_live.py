@@ -1,14 +1,14 @@
 """Opt-in live smoke test against the real WAHA: WAHA_CLI_LIVE=1 .venv/bin/python -m unittest tests.test_live
 
-Read calls only, small limits, never downloadMedia=true. --save-media runs stored-only
-into a temporary directory that is deleted afterwards. Assertions are about shape,
-counts and redaction; nothing personal is printed.
+Read calls only, small limits. Message reads send downloadMedia=true, so ranges stay
+recent (at most 14 days) to avoid CDN backfills of old media. --save-media writes into a
+temporary directory that is deleted afterwards. Assertions are about shape, counts and
+redaction; nothing personal is printed.
 """
 
 import io
 import json
 import os
-import re
 import tempfile
 import time
 import unittest
@@ -35,7 +35,6 @@ class LiveReadOnlySmoke(unittest.TestCase):
         self.assertEqual(code, 0, f"{argv}: exit {code}")
         self.assertNotIn("/f-", out + err)
         self.assertNotRegex(out + err, r"https?://[^\s\"]*/api/files/")
-        self.assertNotIn("downloadMedia=true", err)
         return json.loads(out)
 
     def test_reads(self):
@@ -110,24 +109,18 @@ class LiveReadOnlySmoke(unittest.TestCase):
         self.assertTrue(all("id" in g and "name" in g for g in groups))
         report("groups", groups=len(groups), keys=",".join(keys))
 
-    def test_save_media_stored_only(self):
+    def test_save_media(self):
         with tempfile.TemporaryDirectory(prefix="waha-cli-live-") as tmp:
-            msgs = self.ok("messages", "list", "all", "--since", "7d", "--limit", "30", "--save-media", tmp, "--no-names")
-            saves = [m["media"]["save"] for m in msgs if m.get("hasMedia") and m.get("media")]
-            statuses = {}
-            for s in saves:
-                statuses[s["status"]] = statuses.get(s["status"], 0) + 1
-            files = os.listdir(tmp)
-            for s in saves:
-                if s["status"] == "saved":
-                    self.assertEqual(s["source"], "stored")
-                    self.assertEqual(os.path.getsize(s["path"]), s["bytes"])
-            self.assertEqual(len(files), statuses.get("saved", 0))
-            with_size = sum(1 for m in msgs if m.get("hasMedia") and isinstance((m.get("media") or {}).get("size"), int))
-            with_file = sum(1 for m in msgs if m.get("hasMedia") and re.match(r"^files/[^/]+/[A-Za-z0-9-]+\.[A-Za-z0-9_-]+$",
-                                                                                 str((m.get("media") or {}).get("file"))))
-            report("save-media", messages=len(msgs), media=len(saves), filesWritten=len(files), withSize=with_size,
-                   withFileRef=with_file, **statuses)
+            msgs = self.ok("messages", "list", "all", "--since", "7d", "--limit", "50", "--save-media", tmp, "--no-names")
+            media = [m["media"] for m in msgs if m.get("hasMedia")]
+            saved = [x for x in media if x.get("saved")]
+            for x in saved:
+                self.assertTrue(os.path.getsize(x["saved"]) > 0)
+                self.assertRegex(x["url"], r"^files/[^/]+/[A-Za-z0-9-]+\.[A-Za-z0-9_-]+$")
+            self.assertTrue(all(x.get("saved") or x.get("error") for x in media))
+            self.assertEqual(len(os.listdir(tmp)), len({x["saved"] for x in saved}))
+            report("save-media", messages=len(msgs), media=len(media), saved=len(saved), errors=len(media) - len(saved),
+                   withSize=sum(1 for x in media if isinstance(x.get("size"), int)))
         self.assertFalse(os.path.exists(tmp))
 
 

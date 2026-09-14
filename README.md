@@ -7,8 +7,8 @@ A read-only command-line client for the self-hosted WAHA (WhatsApp HTTP API, GOW
 - **Read-only key only.** The key comes from `$WAHA_MCP_READONLY_KEY`, or else from the one `WAHA_MCP_READONLY_KEY=` line of `~/Code/waha/.env`. The CLI skips every other line of that file, never looks at the admin `WAHA_API_KEY`, sends the key only as the `X-Api-Key` header, and scrubs it from all output.
 - **Client-side allowlist** (`waha_cli/allowlist.py`, printed by `waha-cli routes`). Only `GET` requests to the configured loopback origin get through, and only on the listed routes with validated path and query parameters. Everything else is refused before a socket opens. There's no proxy, and redirects are never followed. Excluded on purpose: pairing/QR, screenshot, session control, presence, profile pictures, live WhatsApp lookups (`/lids/{lid}`, `/lids/pn/{pn}`, `check-exists`, `about`), capping/timelock fetches, keys/apps/environment/debug, and the legacy `GET /api/sendText`.
 - **Capability prefix redaction.** WAHA builds `media.url` as `WAHA_BASE_URL/api/files/...`, and in production that base URL is a secret. Before anything is printed, the CLI cuts everything up to and including `/api/files/`, so the URL becomes `files/<session>/<file>`. The prefix is detected from the URL itself, not read from `.env`. Session config secrets (proxy passwords, webhook URLs/HMAC keys/headers) and `mediaKey` are redacted too.
-- **`downloadMedia` is always explicit.** Message requests always send `downloadMedia=false` unless you opt in with `--download-media`. Listing requests never send `true`. See [Attachments](#attachments).
-- **Pacing.** Requests run one at a time, at least 0.25 s apart. Any request that may make WAHA fetch from WhatsApp's CDN waits at least 2 s after the previous one and is never retried. Paged listings use the same pacing.
+- **`downloadMedia=true` on every message request**, and the allowlist accepts nothing else on the message routes. See [Attachments](#attachments).
+- **Pacing.** Requests run one at a time, at least 0.25 s apart, paged listings included.
 - **Nothing cached on disk.** Name and id lookups are loaded once per invocation from allowlisted store reads and kept in memory only.
 
 ## Setup
@@ -27,7 +27,7 @@ uv run python -m waha_cli <command> [options]         # from the project dir
 
 Global options (before the command): `--session NAME` (default `default`), `-H/--human` for human-readable output instead of JSON, and `--raw` for WAHA's payload as returned (still redacted). `--raw` keeps `_data` in messages, adds no names or attachment info, and leaves group fields in GOWS's PascalCase.
 
-Environment variables: `WAHA_MCP_READONLY_KEY`, `WAHA_CLI_ENV_FILE`, `WAHA_CLI_BASE_URL` (loopback `http://host:port` only, default `http://127.0.0.1:3001`), `WAHA_CLI_SESSION`, `WAHA_CLI_MIN_INTERVAL`, `WAHA_CLI_TIMEOUT`, `WAHA_CLI_PAGE_SIZE` (items per request when paging, 1–1000, default 1000; mainly for testing).
+Environment variables: `WAHA_MCP_READONLY_KEY`, `WAHA_CLI_ENV_FILE`, `WAHA_CLI_BASE_URL` (loopback `http://host:port` only, default `http://127.0.0.1:3001`), `WAHA_CLI_SESSION`, `WAHA_CLI_MIN_INTERVAL`, `WAHA_CLI_TIMEOUT` (seconds per request, default 600), `WAHA_CLI_PAGE_SIZE` (items per request when paging, 1–1000, default 1000; mainly for testing).
 
 ## Commands
 
@@ -39,14 +39,14 @@ Environment variables: `WAHA_MCP_READONLY_KEY`, `WAHA_CLI_ENV_FILE`, `WAHA_CLI_B
 | `sessions get [NAME]` | status, config (redacted), engine info |
 | `me` | paired account, including cached capping and timelock state |
 | `chats list [PAGING --sort-by conversationTimestamp\|id\|name --sort-order --no-merge]` | chats |
-| `messages list CHAT_ID\|all [PAGING --sort-order --since T --until T --from-me\|--not-from-me --ack STATUS --no-merge --no-names --save-media DIR [--force] --download-media [--max-media-errors N] --media-types P,...]` | messages in one chat or across all chats |
-| `messages get MESSAGE_ID [--chat CHAT_ID] [--no-names] [--download-media [--media-types P,...]]` | one message |
+| `messages list CHAT_ID\|all [PAGING --sort-order --since T --until T --from-me\|--not-from-me --ack STATUS --no-merge --no-names --save-media DIR]` | messages in one chat or across all chats |
+| `messages get MESSAGE_ID [--chat CHAT_ID] [--no-merge] [--no-names]` | one message |
 | `contacts list [PAGING --sort-by id\|name --sort-order]` / `contacts get ID` | contacts from WAHA's store |
 | `groups list [PAGING --sort-by id\|subject --sort-order --exclude-participants]` | groups |
 | `groups count` / `groups get GROUP_ID` / `groups participants GROUP_ID` | group details |
 | `labels list` / `labels for-chat CHAT_ID` / `labels chats LABEL_ID` | labels (WhatsApp Business) |
 | `lids list [PAGING]` / `lids count` | stored `@lid` to phone-number mappings |
-| `attachment MESSAGE_ID [--chat CHAT_ID] -o PATH\|DIR [--stored-only] [--force]` | saves one attachment |
+| `attachment MESSAGE_ID [--chat CHAT_ID] -o PATH\|DIR` | saves one attachment |
 
 `PAGING` is `--limit N` or `--all-pages`, plus `--offset N`. See [Paging](#paging).
 
@@ -54,7 +54,7 @@ Environment variables: `WAHA_MCP_READONLY_KEY`, `WAHA_CLI_ENV_FILE`, `WAHA_CLI_B
 
 ## Output and exit codes
 
-JSON goes to stdout. Errors go to stderr as `{"error": {"message", "exitCode", ...}}`. Progress notes (`paging`, `mediaFetch`, `saveMedia`, `names`, `hint`) go to stderr as one JSON object per line. Exit codes:
+JSON goes to stdout. Errors go to stderr as `{"error": {"message", "exitCode", ...}}`. Progress notes (`paging`, `saveMedia`, `names`, `hint`) go to stderr as one JSON object per line. Exit codes:
 
 | Code | Meaning |
 |---|---|
@@ -97,7 +97,7 @@ With `-H`, message lines show `[chat name]  sender` instead of raw ids:
 
 `messages list CHAT` exits 9 with `{"error": {"message": "unknown chat: ...", "chatId": ...}}` when the listing is empty and the chat doesn't exist in WAHA's store. A chat exists if `chats list` has it (under either its `@c.us` or `@lid` form, using the lid mapping), or if it's a joined group. A real chat with nothing in the window returns `[]` with exit 0. A saved contact you have no stored messages with counts as unknown, and the error says `"knownContact": true`. `all` is never checked, and a listing that returned messages needs no check.
 
-With `--chat`, `messages get` and `attachment` check the message's own chat against the one given (WAHA itself ignores the chat in the path). They exit 9 if the chat is unknown or the message belongs to another chat, before any file download or `downloadMedia=true` request.
+With `--chat`, `messages get` and `attachment` check the message's own chat against the one given (WAHA itself ignores the chat in the path). They exit 9 if the chat is unknown or the message belongs to another chat, before any file is saved.
 
 ## Paging
 
@@ -136,44 +136,26 @@ waha-cli contacts list --all-pages
 
 ## Attachments
 
-WAHA's default is to download every missing attachment from WhatsApp when `downloadMedia` is omitted (`WHATSAPP_DOWNLOAD_MEDIA=true`). With `downloadMedia=false`, `media.url` is `null` even if the file is stored.
+Every message request sends `downloadMedia=true`, which is also WAHA's default here (`WHATSAPP_DOWNLOAD_MEDIA=true`). WAHA serves attachments it has stored, and fetches and stores missing ones from WhatsApp's CDN (up to 5 retries each). Recent media is normally already stored, so a 14-day listing takes seconds. A page of older messages can take minutes, because WAHA answers only after every missing file on that page is fetched. That's why `WAHA_CLI_TIMEOUT` defaults to 600 s.
 
-**In message output** (unless `--raw`), each media message's `media` also carries what's knowable without downloading:
+**In message output** (unless `--raw`), each media message's `media` has:
 
 | Field | Value |
 |---|---|
-| `media.file` | derived stored-file reference `files/<session>/<Info.ID>.<ext>`: where WAHA keeps the file once downloaded. It doesn't confirm the file exists. |
-| `media.filename` | the original file name from the engine payload (documents), else `null` |
-| `media.size` | `fileLength` in bytes from the engine payload, else `null` |
+| `url` | the stored file as `files/<session>/<file>` (capability prefix removed), or `null` with an `error` |
+| `mimetype` | from WAHA |
+| `filename` | the original file name (documents), when present |
+| `size` | `fileLength` in bytes from the engine payload, when present |
+| `error` | `{"message", "code"?}` when WAHA couldn't get the file (e.g. old media where the CDN returns 403), or when saving failed |
+| `saved` | the local path, with `--save-media` or `attachment` |
 
-The file name is `<Info.ID>.<ext>`, where `ext` is the first extension mime-types 2.1.35 / mime-db 1.52.0 gives for the mimetype (`false` if unknown, `application/was` → `zip`, Lottie stickers → `webp`/`zip`).
-
-**`messages list ... --save-media DIR`** saves the listed messages' attachments into an existing directory as `<Info.ID>.<ext>`:
-
-- By default it uses stored files only (`GET /api/files/<session>/<file>`). A file that isn't stored gets `"not-stored"`.
-- With `--download-media` as well, a message whose file isn't stored is re-read once with `downloadMedia=true` and the file WAHA reports is saved. The same preflight, 2 s pacing and stop rules apply as for `--download-media` below.
-- An existing file is left alone (`"exists"`, no request made) unless `--force`.
-- `--media-types` limits which mimetypes are saved.
-- Each media message gets `media.save`: `{"status": "saved", "path", "source": "stored"|"downloadMedia", "file", "bytes"}`, or `{"status": "exists"|"not-stored"|"error"|"skipped"|"filtered", "reason"}`. A `{"saveMedia": {...}}` summary goes to stderr.
+**Saving.** `messages list ... --save-media DIR` saves every listed attachment into an existing directory. `attachment MESSAGE_ID -o PATH|DIR` saves one. Both fetch the path from `media.url` (`GET /api/files/<session>/<file>` on the loopback origin, with the read-only key) and replace any file with the same name. A message whose file can't be fetched or saved gets `media.error`, and the listing carries on. A `{"saveMedia": {"saved", "errors"}}` summary goes to stderr. `attachment` prints `{"id", "chatId", "media"}`, or exits 7 with the same fields when the file couldn't be saved.
 
 ```bash
 mkdir -p /tmp/wa-files
 waha-cli messages list 120363000000000001@g.us --since 7d --save-media /tmp/wa-files
-waha-cli messages list all --since 2d --save-media /tmp/wa-files --media-types image/,application/pdf
+waha-cli attachment false_120363000000000001@g.us_AAA0000000000006_90000000000001@lid -o /tmp/wa-files/report.pdf
 ```
-
-**Other ways to get files:**
-
-- `attachment` first tries the stored file. If that returns 404 and `--stored-only` isn't set, it makes **one** request for that message with `downloadMedia=true`. If WAHA returns a URL, it fetches the file from the loopback origin. If WAHA reports `media.error` or no URL, the CLI exits 7 without retrying.
-- `messages list ... --download-media` (without `--save-media`) never sends `downloadMedia=true` on the listing itself, because WAHA would fetch all missing files in parallel. Instead the CLI:
-  1. lists with `false`;
-  2. checks that the session is `WORKING` and that neither capping nor the reachout timelock is active;
-  3. re-reads each matching media message one at a time with `downloadMedia=true`, at least 2 s apart.
-
-  It stops after `--max-media-errors` consecutive failures (default 2), or immediately on WhatsApp errors 463/475. Each message gets `media.fetch` = `ok` / `error` / `skipped` / `filtered`, and a summary goes to stderr.
-- A successful fetch makes WAHA store the file permanently (`WHATSAPP_FILES_LIFETIME=0`).
-
-The mime table is `waha_cli/data/mime_extensions.json`, generated from upstream by `scripts/gen_mime_table.py` (see its docstring).
 
 ## Tests
 
@@ -184,15 +166,14 @@ WAHA_CLI_LIVE=1 .venv/bin/python -m unittest tests.test_live     # live smoke te
 
 The offline suite runs against a synthetic GOWS-shaped store (`tests/fakes.py`: made-up ids, names and numbers). It covers:
 - refusal of non-allowlisted paths, other origins, non-GET methods and bad query params, before any transport call;
-- an explicit `downloadMedia` on every message request, `true` only with the opt-in, across names, paging, existence checks and `--save-media`;
-- pacing and stop rules;
+- `downloadMedia=true` on every message request (listings, paging, `messages get`, `--save-media`, `attachment`);
+- media fields, `--save-media` and `attachment` saving via the `media.url` path, with per-message errors that don't abort the listing;
 - redaction of capability prefixes, secrets and the key;
-- the stored-file-key derivation;
-- name/phone enrichment, unknown chats, paging (pinned bound, de-duplication, equality with a single request), group field mapping and `--save-media`.
+- name/phone enrichment, unknown chats, paging (pinned bound, de-duplication, equality with a single request) and group field mapping.
 
-Two consistency tests also run when their source files exist: the allowlist against `/tmp/waha-openapi.json`, and the mime table against a mime-db 1.52.0 checkout.
+When `/tmp/waha-openapi.json` exists, a consistency test also checks the allowlist against it.
 
-The live test only reads. It uses small limits, never `downloadMedia=true`, and runs `--save-media` stored-only into a temporary directory it deletes. It prints counts and field names only.
+The live test only reads, with small limits and ranges of at most 14 days (older ranges would make WAHA fetch old media from the CDN). It runs `--save-media` into a temporary directory it deletes, and prints counts and field names only.
 
 ## WAHA-internal behaviour worth knowing
 

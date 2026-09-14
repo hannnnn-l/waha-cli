@@ -92,7 +92,7 @@ def _swa(jid):
 
 def gows_message(raw_id, chat, ts, *, from_me=False, sender=None, sender_alt="", recipient_alt="", push_name="",
                  body="text", content=None):
-    """A message as WAHA's GOWS engine lists it (downloadMedia=false)."""
+    """A message as WAHA's GOWS engine stores it; FakeWaha fills media.url/error on reads."""
     group = chat.endswith("@g.us")
     sender = sender or (ME_LID if from_me else chat)
     content = content or {"conversation": body}
@@ -228,11 +228,23 @@ class FakeWaha:
             msg = next((m for m in self.messages if m["_data"]["Info"]["ID"] == raw), None)
             if msg is None:
                 return 500, {"message": "message not found"}
-            return 200, json.loads(json.dumps(msg))
+            return 200, self._with_media(msg, query)
         if route == "files.get":
             key = path[len("/api/files/"):]
             return (200, self.files[key]) if key in self.files else (404, {"message": "Not Found"})
         raise AssertionError(f"unexpected route {route}")
+
+    def _with_media(self, msg, query):
+        """downloadMedia=true: url of the stored file, else the error WAHA reports when the CDN refuses."""
+        msg = json.loads(json.dumps(msg))
+        if msg["media"] and query.get("downloadMedia") == "true":
+            key = next((k for k in self.files if k.startswith(f"default/{msg['_data']['Info']['ID']}.")), None)
+            if key:
+                msg["media"]["url"] = f"{CAPABILITY_BASE}/api/files/{key}"
+            else:
+                msg["media"]["error"] = {"details": "Error: download failed with status code 403\n    at stack",
+                                         "code": 13}
+        return msg
 
     def _messages(self, path, query):
         chat = path.split("/")[4]
@@ -251,7 +263,7 @@ class FakeWaha:
         if "filter.fromMe" in query:
             items = [m for m in items if m["fromMe"] == (query["filter.fromMe"] == "true")]
         items = sorted(items, key=lambda m: m["timestamp"], reverse=query.get("sortOrder") != "asc")
-        page = json.loads(json.dumps(self._page(items, query)))
+        page = [self._with_media(m, query) for m in self._page(items, query)]
         if self.page_hook:
             self.page_hook(self)
         return page

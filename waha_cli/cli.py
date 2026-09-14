@@ -17,11 +17,6 @@ from .timeparse import TimeParseError, parse_time
 EXIT_GUARD, EXIT_HTTP, EXIT_NETWORK, EXIT_CONFIG, EXIT_MEDIA, EXIT_IO, EXIT_USAGE = 3, 4, 5, 6, 7, 8, 2
 EXIT_NOT_FOUND = 9
 
-# Consecutive per-message media failures after which a listing stops fetching.
-DEFAULT_MAX_MEDIA_ERRORS = 2
-# WhatsApp error codes that mean "stop now" (README CDN guidance).
-_STOP_CODES = re.compile(r"\b(463|475)\b")
-
 
 class CliError(Exception):
     def __init__(self, message, code, **extra):
@@ -49,13 +44,6 @@ def _time_arg(value):
         return parse_time(value)
     except TimeParseError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from None
-
-
-def _mimetype_prefixes(value):
-    items = [v.strip() for v in value.split(",") if v.strip()]
-    if not items or not allowlist.q_mimetype_prefixes(",".join(items)):
-        raise argparse.ArgumentTypeError("comma-separated mimetype prefixes, e.g. image/,application/pdf")
-    return items
 
 
 def _checked(kind, value):
@@ -100,16 +88,26 @@ def _strip_raw(value):
     return value
 
 
-def _summarise_media_errors(msg):
-    """media.error is a serialized JS Error with a stack trace; keep the gist."""
+def _media_fields(msg):
+    """media: error gists (also on replyTo), an error when there's no URL, filename and size from the payload."""
     for holder in (msg, msg.get("replyTo") if isinstance(msg.get("replyTo"), dict) else None):
         m = holder.get("media") if isinstance(holder, dict) else None
         if isinstance(m, dict) and m.get("error"):
             m["error"] = _error_gist(m["error"])
+    if msg.get("hasMedia"):
+        info = media.media_info(msg)
+        target = _media_of(msg)
+        if not target.get("url") and not target.get("error"):
+            target["error"] = {"message": "WAHA returned no media URL"}
+        if target.get("filename") is None and "filename" in info:
+            target["filename"] = info["filename"]
+        if "size" in info:
+            target["size"] = info["size"]
     return msg
 
 
 def _error_gist(err):
+    """media.error is a serialized JS Error with a stack trace; keep the gist."""
     if isinstance(err, dict):
         details = str(err.get("details") or err.get("message") or "").strip()
         gist = {"message": details.splitlines()[0][:300] if details else "unknown media error"}
@@ -120,21 +118,14 @@ def _error_gist(err):
 
 
 def _prepare_messages(ctx, session, data, args):
-    """Unless --raw: media error gists, attachment info, names (unless --no-names), then drop _data."""
+    """Unless --raw: media fields, names (unless --no-names), then drop _data."""
     if args.raw:
         return data
     directory = None if getattr(args, "no_names", False) else ctx.directory(session)
     for m in data if isinstance(data, list) else [data]:
         if not isinstance(m, dict):
             continue
-        _summarise_media_errors(m)
-        info = media.media_info(m, session)
-        if info:
-            target = _media_of(m)
-            target["file"] = info["file"]
-            if target.get("filename") is None:
-                target["filename"] = info.get("filename")
-            target["size"] = info.get("size")
+        _media_fields(m)
         if directory:
             directory.enrich_message(m)
     if directory and directory.unavailable:
@@ -169,36 +160,54 @@ def _require_known_chat(ctx, session, chat, args):
                     "equivalentIds": sorted(directory.equivalents(chat) - {normalize_jid(chat)})})
 
 
-def _fetch_in_chat(ctx, session, chat, args, download):
-    """Fetch a message; with --chat, first check the chat exists and holds this message.
+def _fetch_in_chat(ctx, session, chat, args):
+    """Fetch a message; with --chat, check the chat exists and holds this message.
 
     WAHA looks messages up by raw id only and ignores the chat in the path, so the
-    check is done here, from allowlisted store reads, before any downloadMedia=true request.
+    check is done here, from allowlisted store reads, before any file is saved.
     """
-    if not getattr(args, "chat", None):
-        return fetch_message(ctx, session, chat, args.message_id, args, download)
     try:
-        msg = fetch_message(ctx, session, chat, args.message_id, args, download=False)
+        msg = fetch_message(ctx, session, chat, args.message_id, args)
     except HttpError:
-        if not ctx.directory(session).chat_known(chat):
+        if args.chat and not ctx.directory(session).chat_known(chat):
             raise _unknown_chat(ctx, session, chat) from None
         raise
-    actual = _message_chat(msg)
-    directory = ctx.directory(session)
-    if not (actual and directory.same_chat(actual, chat)):
-        if not directory.chat_known(chat):
-            raise _unknown_chat(ctx, session, chat)
-        if actual:
-            raise CliError("message is not in the given chat", EXIT_NOT_FOUND, chatId=chat, messageChatId=actual)
-    if download:
-        return fetch_message(ctx, session, chat, args.message_id, args, download=True)
+    if args.chat:
+        actual = _message_chat(msg)
+        directory = ctx.directory(session)
+        if not (actual and directory.same_chat(actual, chat)):
+            if not directory.chat_known(chat):
+                raise _unknown_chat(ctx, session, chat)
+            if actual:
+                raise CliError("message is not in the given chat", EXIT_NOT_FOUND, chatId=chat, messageChatId=actual)
     return msg
 
 
-def _save_dir(path):
-    if not os.path.isdir(path):
-        raise CliError(f"--save-media directory does not exist: {path}", EXIT_IO)
-    return os.path.abspath(path)
+def _save_media(ctx, msg, dest):
+    """Save msg's attachment from the path in media.url to dest (a file, or a directory to put it in).
+
+    Existing files are replaced. Sets media.saved to the local path, or media.error; returns True when saved.
+    """
+    target = _media_of(msg)
+    ref = local_file_ref(target.get("url"))
+    if not ref:  # a missing URL or WAHA's media.error is reported by _media_fields
+        if target.get("url"):
+            target["error"] = {"message": "media.url is not a WAHA files URL"}
+        return False
+    path = os.path.join(dest, os.path.basename(ref)) if os.path.isdir(dest) else dest
+    try:
+        ctx.client.download_file(ref[len("files/"):], path)
+    except (allowlist.GuardError, HttpError, NetworkError, OSError) as exc:
+        target["error"] = {"message": str(exc)}
+        return False
+    target["saved"] = os.path.abspath(path)
+    return True
+
+
+def _media_of(message):
+    if not isinstance(message.get("media"), dict):
+        message["media"] = {}
+    return message["media"]
 
 
 # --------------------------------------------------------------- commands
@@ -252,30 +261,23 @@ def cmd_chats_list(ctx, args):
     return _listing(ctx, ["api", session, "chats"], query, args), "chats"
 
 
-def _message_query(args, download):
-    query = {"downloadMedia": bool(download)}  # always explicit
-    if download and args.media_types:
-        query["downloadMediaMimetypes"] = ",".join(args.media_types)
+def _message_query(args):
+    query = {"downloadMedia": True}  # always: media.url then points at the stored file
     if args.no_merge:
         query["merge"] = False
     return query
 
 
-def fetch_message(ctx, session, chat_id, message_id, args, download):
-    return ctx.client.get_json(
-        ["api", session, "chats", chat_id, "messages", message_id], _message_query(args, download)
-    )
+def fetch_message(ctx, session, chat_id, message_id, args):
+    return ctx.client.get_json(["api", session, "chats", chat_id, "messages", message_id], _message_query(args))
 
 
 def cmd_messages_list(ctx, args):
     session = _session(args)
     chat = args.chat_id if args.chat_id == "all" else _checked("chatId", args.chat_id)
     _page_args(args)
-    if args.media_types and not (args.download_media or args.save_media):
-        raise CliError("--media-types only applies with --download-media or --save-media", EXIT_USAGE)
-    if args.force and not args.save_media:
-        raise CliError("--force only applies with --save-media", EXIT_USAGE)
-    save_dir = _save_dir(args.save_media) if args.save_media else None
+    if args.save_media and not os.path.isdir(args.save_media):
+        raise CliError(f"--save-media directory does not exist: {args.save_media}", EXIT_IO)
     until = args.until
     if until is None and paging.needs_paging(args.limit, args.all_pages, ctx.page_size):
         # Pin the upper bound so messages arriving while paging don't shift the offsets.
@@ -285,7 +287,7 @@ def cmd_messages_list(ctx, args):
         "offset": None,
         "sortBy": "timestamp",
         "sortOrder": args.sort_order,
-        "downloadMedia": False,  # listings never ask WAHA to download; see the per-message loops below
+        "downloadMedia": True,
         "filter.timestamp.gte": args.since,
         "filter.timestamp.lte": until,
         "filter.fromMe": args.from_me,
@@ -299,190 +301,19 @@ def cmd_messages_list(ctx, args):
         ctx.notice({"paging": {**stats, "until": until}})
     if chat != "all" and messages == []:
         _require_known_chat(ctx, session, chat, args)
-    if isinstance(messages, list):
-        if save_dir:
-            _save_listing_media(ctx, session, messages, args, save_dir)
-        elif args.download_media:
-            _fetch_listing_media(ctx, session, messages, args)
+    if args.save_media and isinstance(messages, list):
+        summary = {"saved": 0, "errors": 0}
+        for m in messages:
+            if isinstance(m, dict) and m.get("hasMedia"):
+                summary["saved" if _save_media(ctx, m, args.save_media) else "errors"] += 1
+        ctx.notice({"saveMedia": summary})
     return _prepare_messages(ctx, session, messages, args), "messages"
-
-
-def _fetch_listing_media(ctx, session, messages, args):
-    """One message at a time with downloadMedia=true, >= 2 s apart, stopping on repeated CDN errors."""
-    wanted = []
-    for m in messages:
-        if isinstance(m, dict) and m.get("hasMedia"):
-            if media.matches_mimetype_prefixes(_media_of(m).get("mimetype"), args.media_types):
-                wanted.append(m)
-            else:
-                _media_of(m)["fetch"] = "filtered"
-    summary = {"candidates": len(wanted), "ok": 0, "error": 0, "skipped": 0, "stopped": None}
-    if wanted:
-        stop = _media_preflight(ctx, session)
-        consecutive = 0
-        for m in wanted:
-            mid = m.get("id") if isinstance(m.get("id"), str) else ""
-            chat_id = media.chat_id_from_message_id(mid)
-            if stop or not chat_id or not allowlist.is_chat_id(chat_id) or not allowlist.is_message_id(mid):
-                _media_of(m)["fetch"] = "skipped"
-                summary["skipped"] += 1
-                continue
-            fresh, fresh_media = _fetch_fresh_media(ctx, session, chat_id, mid, m, args)
-            if fresh_media.get("url"):
-                fresh_media["fetch"] = "ok"
-                summary["ok"] += 1
-                consecutive = 0
-                continue
-            fresh_media["fetch"] = "error"
-            summary["error"] += 1
-            consecutive += 1
-            stop = _stop_reason(fresh_media, consecutive, args)
-        summary["stopped"] = stop or None
-    ctx.notice({"mediaFetch": summary})
-
-
-def _fetch_fresh_media(ctx, session, chat_id, mid, m, args):
-    """Re-read one listed message with downloadMedia=true and put its media back on the listed message."""
-    try:
-        fresh = fetch_message(ctx, session, chat_id, mid, args, download=True)
-    except (HttpError, NetworkError) as exc:
-        fresh = {"media": {**_media_of(m), "url": None, "error": {"message": str(exc)}}}
-    fresh_media = (fresh or {}).get("media") or {}
-    m["media"] = fresh_media
-    if isinstance(fresh, dict) and "replyTo" in fresh:
-        m["replyTo"] = fresh["replyTo"]
-    return fresh, fresh_media
-
-
-def _stop_reason(fresh_media, consecutive, args):
-    if _STOP_CODES.search(json.dumps(fresh_media.get("error"), default=str)):
-        return "WhatsApp error 463/475"
-    if consecutive >= args.max_media_errors:
-        return f"{consecutive} consecutive media errors"
-    return None
-
-
-def _save_listing_media(ctx, session, messages, args, save_dir):
-    """Save the listed messages' attachments into save_dir as <Info.ID>.<ext>.
-
-    Stored files only, unless --download-media: then a message whose file isn't
-    stored is re-read with downloadMedia=true (preflight, >= 2 s apart, same stop
-    rules as the listing fetch). Existing files are left alone unless --force.
-    Each media message gets media.save = {status, path?, source?, bytes?, reason?}.
-    """
-    summary = {"candidates": 0, "saved": 0, "exists": 0, "notStored": 0, "error": 0, "skipped": 0,
-               "filtered": 0, "stopped": None}
-    stop, preflight_done, consecutive = None, False, 0
-    for m in messages:
-        if not isinstance(m, dict) or not m.get("hasMedia"):
-            continue
-        if not media.matches_mimetype_prefixes(_media_of(m).get("mimetype"), args.media_types):
-            _media_of(m)["save"] = {"status": "filtered"}
-            summary["filtered"] += 1
-            continue
-        summary["candidates"] += 1
-        names = [n for n in media.stored_file_candidates(m) if allowlist.SEGMENT["file"](n)]
-        if not names:
-            _media_of(m)["save"] = {"status": "error", "reason": "no usable message id to derive the file name"}
-            summary["error"] += 1
-            continue
-        existing = next((n for n in names if os.path.lexists(os.path.join(save_dir, n))), None)
-        if existing and not args.force:
-            _media_of(m)["save"] = {"status": "exists", "path": os.path.join(save_dir, existing),
-                                    "reason": "file already exists (use --force to overwrite)"}
-            summary["exists"] += 1
-            continue
-
-        result = None
-        for name in names:
-            result = _save_file(ctx, session, name, save_dir, args.force, "stored")
-            if result:
-                break
-        if result:
-            _media_of(m)["save"] = result
-            summary["saved" if result["status"] == "saved" else "exists"] += 1
-            continue
-        if not args.download_media:
-            _media_of(m)["save"] = {"status": "not-stored",
-                                    "reason": "not stored by WAHA; add --download-media to fetch it from WhatsApp"}
-            summary["notStored"] += 1
-            continue
-
-        if not preflight_done:
-            stop, preflight_done = _media_preflight(ctx, session), True
-        mid = m.get("id") if isinstance(m.get("id"), str) else ""
-        chat_id = media.chat_id_from_message_id(mid)
-        if stop or not chat_id or not allowlist.is_chat_id(chat_id) or not allowlist.is_message_id(mid):
-            _media_of(m)["fetch"] = "skipped"
-            _media_of(m)["save"] = {"status": "skipped", "reason": stop or "message id can't be re-read"}
-            summary["skipped"] += 1
-            continue
-        _, fresh_media = _fetch_fresh_media(ctx, session, chat_id, mid, m, args)
-        ref = local_file_ref(fresh_media.get("url"))
-        parts = ref.split("/") if ref else []
-        result = None
-        if len(parts) == 3 and parts[1] == session and allowlist.SEGMENT["file"](parts[2]):
-            result = _save_file(ctx, session, parts[2], save_dir, args.force, "downloadMedia")
-            reason = "WAHA reported a media URL but the file was not found"
-        elif ref:
-            reason = "WAHA returned an unexpected media file reference"
-        else:
-            error = fresh_media.get("error")
-            reason = (_error_gist(error) if error else {"message": "WAHA returned no media URL"})["message"]
-        if result:
-            fresh_media["fetch"] = "ok"
-            fresh_media["save"] = result
-            summary["saved" if result["status"] == "saved" else "exists"] += 1
-            consecutive = 0
-            continue
-        fresh_media["fetch"] = "error"
-        fresh_media["save"] = {"status": "error", "reason": reason}
-        summary["error"] += 1
-        consecutive += 1
-        stop = _stop_reason(fresh_media, consecutive, args)
-    summary["stopped"] = stop
-    ctx.notice({"saveMedia": summary})
-
-
-def _save_file(ctx, session, name, save_dir, force, source):
-    """GET files/<session>/<name> into save_dir. None when WAHA doesn't have the file."""
-    target = os.path.join(save_dir, name)
-    try:
-        written = ctx.client.download_file(session, name, target, overwrite=force)
-    except FileExistsError:
-        return {"status": "exists", "path": target, "reason": "file already exists (use --force to overwrite)"}
-    if written is None:
-        return None
-    return {"status": "saved", "path": target, "source": source, "file": f"files/{session}/{name}", "bytes": written}
-
-
-def _media_of(message):
-    if not isinstance(message.get("media"), dict):
-        message["media"] = {}
-    return message["media"]
-
-
-def _media_preflight(ctx, session):
-    """Refuse to start CDN fetches while the account is restricted. Returns a stop reason or None."""
-    info = ctx.client.get_json(["api", "sessions", session])
-    if not isinstance(info, dict) or info.get("status") != "WORKING":
-        return "session is not WORKING"
-    me = info.get("me") or {}
-    capping = (me.get("messageCapping") or {}).get("cappingStatus")
-    if capping not in (None, "NONE"):
-        return f"message capping status {capping}"
-    if (me.get("reachoutTimelock") or {}).get("isActive"):
-        return "reachout timelock active"
-    return None
 
 
 def cmd_messages_get(ctx, args):
     session = _session(args)
     _checked("messageId", args.message_id)
-    chat = _resolve_chat(args)
-    if args.media_types and not args.download_media:
-        raise CliError("--media-types only applies with --download-media", EXIT_USAGE)
-    msg = _fetch_in_chat(ctx, session, chat, args, download=args.download_media)
+    msg = _fetch_in_chat(ctx, session, _resolve_chat(args), args)
     return _prepare_messages(ctx, session, msg, args), "messages"
 
 
@@ -584,60 +415,17 @@ def cmd_attachment(ctx, args):
     session = _session(args)
     _checked("messageId", args.message_id)
     chat = _resolve_chat(args)
-    dest = args.output
-    if os.path.isdir(dest):
-        dest_dir, dest_name = dest, None
-    else:
-        dest_dir, dest_name = os.path.dirname(os.path.abspath(dest)) or ".", os.path.basename(dest)
-        if not os.path.isdir(dest_dir):
-            raise CliError(f"output directory does not exist: {dest_dir}", EXIT_IO)
-    if dest_name and os.path.exists(dest) and not args.force:
-        raise CliError(f"refusing to overwrite existing file: {dest} (use --force)", EXIT_IO)
-
-    msg = _fetch_in_chat(ctx, session, chat, args, download=False)
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    if not os.path.isdir(out_dir):
+        raise CliError(f"output directory does not exist: {out_dir}", EXIT_IO)
+    msg = _fetch_in_chat(ctx, session, chat, args)
     if not isinstance(msg, dict) or not msg.get("hasMedia"):
         raise CliError("message has no media", EXIT_MEDIA, messageId=args.message_id)
-    info = {
-        "chatId": chat,
-        "messageId": msg.get("id") or args.message_id,
-        "mimetype": (msg.get("media") or {}).get("mimetype"),
-        "filename": (msg.get("media") or {}).get("filename"),
-    }
-
-    def save(file_name, source):
-        target = os.path.join(dest_dir, file_name) if dest_name is None else dest
-        if os.path.exists(target) and not args.force:
-            raise CliError(f"refusing to overwrite existing file: {target} (use --force)", EXIT_IO)
-        written = ctx.client.download_file(session, file_name, target, overwrite=args.force)
-        if written is None:
-            return None
-        return {**info, "source": source, "file": f"files/{session}/{file_name}",
-                "saved": os.path.abspath(target), "bytes": written}
-
-    candidates = media.stored_file_candidates(msg)
-    for name in candidates:
-        if not allowlist.SEGMENT["file"](name):
-            continue
-        result = save(name, "stored")
-        if result:
-            return result, None
-
-    if args.stored_only:
-        raise CliError("attachment is not stored locally", EXIT_MEDIA, tried=[f"files/{session}/{n}" for n in candidates])
-
-    # One request, downloadMedia=true: WAHA fetches this file from WhatsApp's CDN.
-    fresh = fetch_message(ctx, session, chat, args.message_id, args, download=True)
-    fresh_media = (fresh or {}).get("media") or {}
-    ref = local_file_ref(fresh_media.get("url"))
-    if not ref:
-        error = _error_gist(fresh_media["error"]) if fresh_media.get("error") else {"message": "WAHA returned no media URL"}
-        raise CliError("attachment could not be fetched from WhatsApp", EXIT_MEDIA, mediaError=error, **info)
-    parts = ref.split("/")
-    if len(parts) != 3 or parts[1] != session or not allowlist.SEGMENT["file"](parts[2]):
-        raise CliError("WAHA returned an unexpected media file reference", EXIT_MEDIA, file=ref)
-    result = save(parts[2], "downloadMedia")
-    if not result:
-        raise CliError("WAHA reported a media URL but the file was not found", EXIT_MEDIA, file=ref)
+    saved = _save_media(ctx, msg, args.output)
+    result = {"id": msg.get("id") or args.message_id, "chatId": _message_chat(msg) or chat,
+              "media": _media_fields(msg)["media"]}
+    if not saved:
+        raise CliError("attachment could not be saved", EXIT_MEDIA, **result)
     return result, None
 
 
@@ -670,11 +458,7 @@ def build_parser():
     def order(sp):
         sp.add_argument("--sort-order", choices=["asc", "desc"], default=None)
 
-    def media_opts(sp):
-        sp.add_argument("--download-media", action="store_true",
-                        help="let WAHA fetch attachments missing locally from WhatsApp's CDN (default: never)")
-        sp.add_argument("--media-types", type=_mimetype_prefixes, default=None,
-                        help="with --download-media/--save-media: only these mimetype prefixes, e.g. image/,application/pdf")
+    def message_opts(sp):
         sp.add_argument("--no-merge", action="store_true", help="don't merge @lid and @c.us chats of one contact")
         sp.add_argument("--no-names", action="store_true",
                         help="don't add chatName/chatPhone/fromName/fromPhone (saves the directory lookups)")
@@ -712,17 +496,13 @@ def build_parser():
     fm.add_argument("--from-me", dest="from_me", action="store_const", const=True, default=None, help="only messages I sent")
     fm.add_argument("--not-from-me", dest="from_me", action="store_const", const=False, help="only messages I received")
     sp.add_argument("--ack", choices=["ERROR", "PENDING", "SERVER", "DEVICE", "READ", "PLAYED"], default=None)
-    media_opts(sp)
-    sp.add_argument("--max-media-errors", type=_limit(1, 20), default=DEFAULT_MAX_MEDIA_ERRORS,
-                    help=f"with --download-media: stop after this many consecutive failures (default {DEFAULT_MAX_MEDIA_ERRORS})")
+    message_opts(sp)
     sp.add_argument("--save-media", metavar="DIR", default=None,
-                    help="save the listed messages' attachments into DIR (stored files only; "
-                         "add --download-media to fetch missing ones)")
-    sp.add_argument("--force", action="store_true", help="with --save-media: overwrite existing files")
+                    help="save the listed messages' attachments into DIR (existing files are replaced)")
     sp = add(msgs, "get", cmd_messages_get, "one message by id")
     sp.add_argument("message_id", help="serialized id (true_123@c.us_3EB0...) or raw id with --chat")
     sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids (checked against the message)")
-    media_opts(sp)
+    message_opts(sp)
 
     contacts = sub.add_parser("contacts", help="contacts").add_subparsers(dest="sub", metavar="SUBCOMMAND")
     contacts.required = True
@@ -760,14 +540,11 @@ def build_parser():
     paging_opts(sp, 100)
     add(lids, "count", cmd_lids_count, "number of known mappings")
 
-    sp = add(sub, "attachment", cmd_attachment,
-             "save a message's attachment: stored file first, else one downloadMedia=true fetch")
+    sp = add(sub, "attachment", cmd_attachment, "save one message's attachment (existing files are replaced)")
     sp.add_argument("message_id", help="serialized id or raw id with --chat")
     sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids (checked against the message)")
     sp.add_argument("-o", "--output", required=True, help="file path, or an existing directory")
-    sp.add_argument("--stored-only", action="store_true", help="never ask WAHA to fetch from WhatsApp")
-    sp.add_argument("--force", action="store_true", help="overwrite an existing output file")
-    sp.set_defaults(media_types=None, no_merge=False)
+    sp.set_defaults(no_merge=False)
     return p
 
 

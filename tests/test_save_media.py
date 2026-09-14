@@ -1,42 +1,39 @@
-"""Fix 5: attachment info in listings and --save-media."""
+"""Attachments: media fields in message output, --save-media and attachment."""
 
 import json
 import os
 import tempfile
 import unittest
 
-from waha_cli import media
-
-from tests.fakes import CAPABILITY_BASE, GROUP, FakeWaha, run_cli
+from tests.fakes import ALICE_PN, CAPABILITY_BASE, GROUP, FakeWaha, run_cli
 
 IMAGE = "default/AAA0000000000005.jpeg"
 DOC = "default/AAA0000000000006.pdf"
+CDN_403 = "Error: download failed with status code 403"
 
 
 def media_by_raw_id(out):
     return {m["id"].split("_")[2]: m.get("media") for m in json.loads(out)}
 
 
-class ListingMediaInfoTests(unittest.TestCase):
-    def test_listing_carries_file_reference_filename_and_size(self):
-        code, out, err, transport, _ = run_cli(["messages", "list", GROUP, "--no-names"], FakeWaha())
+class MediaFieldsTests(unittest.TestCase):
+    def test_listing_media_fields(self):
+        code, out, err, transport, _ = run_cli(["messages", "list", GROUP, "--no-names"], FakeWaha(files={IMAGE: b"x"}))
         self.assertEqual(code, 0, err)
         items = media_by_raw_id(out)
-        self.assertEqual(items["AAA0000000000005"], {"url": None, "mimetype": "image/jpeg",
-                                                     "file": "files/default/AAA0000000000005.jpeg",
-                                                     "filename": None, "size": 12345})
-        self.assertEqual(items["AAA0000000000006"]["file"], "files/default/AAA0000000000006.pdf")
-        self.assertEqual(items["AAA0000000000006"]["filename"], "report.pdf")
-        self.assertEqual(items["AAA0000000000006"]["size"], 2048)
+        self.assertEqual(items["AAA0000000000005"], {"url": "files/" + IMAGE, "mimetype": "image/jpeg", "size": 12345})
+        self.assertEqual(items["AAA0000000000006"], {"url": None, "mimetype": "application/pdf", "filename": "report.pdf",
+                                                     "error": {"message": CDN_403, "code": 13}, "size": 2048})
         self.assertIsNone(items["AAA0000000000007"])  # no media
-        self.assertEqual(transport.routes(), ["chats.messages"])  # nothing downloaded or probed
+        self.assertEqual(transport.routes(), ["chats.messages"])  # no file requests without --save-media
         self.assertNotIn("_data", out)
+        self.assertNotIn("waha-mcp.example.test", out + err)
 
-    def test_media_content_looks_through_wrappers(self):
-        msg = {"_data": {"Message": {"ephemeralMessage": {"message": {"viewOnceMessageV2": {"message": {
-            "videoMessage": {"mimetype": "video/mp4", "fileLength": 7}}}}}}}}
-        self.assertEqual(media.media_content(msg)["fileLength"], 7)
-        self.assertIsNone(media.media_content({"_data": {"Message": {"conversation": "hi"}}}))
+    def test_human_output(self):
+        code, out, err, _, _ = run_cli(["-H", "messages", "list", GROUP, "--no-names"], FakeWaha(files={IMAGE: b"x"}))
+        self.assertEqual(code, 0, err)
+        self.assertIn("[image/jpeg 12.1 KB files/default/AAA0000000000005.jpeg]", out)
+        self.assertIn(f'[application/pdf "report.pdf" 2.0 KB (error: {CDN_403})]', out)
 
 
 class SaveMediaTests(unittest.TestCase):
@@ -47,103 +44,71 @@ class SaveMediaTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_save(self, *extra, files=None, waha=None):
-        waha = waha or FakeWaha(files=files if files is not None else {IMAGE: b"jpeg-bytes"})
-        return run_cli(["messages", "list", GROUP, "--save-media", self.dir, "--no-names", *extra], waha)
+    def test_saves_via_media_url_and_reports_errors_per_message(self):
+        waha = FakeWaha(files={IMAGE: b"jpeg-bytes"})
+        waha.messages.append(json.loads(json.dumps(waha.messages[4])))  # a second image, not on WAHA's disk
+        waha.messages[-1]["_data"]["Info"]["ID"] = "AAA0000000000008"
+        waha.messages[-1]["id"] = waha.messages[-1]["id"].replace("AAA0000000000005", "AAA0000000000008")
+        waha.files["default/AAA0000000000008.jpeg"] = None  # WAHA reports a URL, but the file is gone (404)
+        original = waha.__call__
 
-    def test_stored_only_by_default(self):
-        code, out, err, transport, _ = self.run_save()
+        def handler(route, path, query):
+            if route == "files.get" and waha.files.get(path[len("/api/files/"):]) is None:
+                return 404, {"message": "Not Found"}
+            return original(route, path, query)
+
+        code, out, err, transport, _ = run_cli(["messages", "list", GROUP, "--save-media", self.dir, "--no-names"],
+                                               handler)
         self.assertEqual(code, 0, err)
         items = media_by_raw_id(out)
-        saved = items["AAA0000000000005"]["save"]
-        self.assertEqual(saved["status"], "saved")
-        self.assertEqual(saved["source"], "stored")
-        self.assertEqual(saved["path"], os.path.join(self.dir, "AAA0000000000005.jpeg"))
-        self.assertEqual(saved["bytes"], len(b"jpeg-bytes"))
-        with open(saved["path"], "rb") as fh:
+        image = items["AAA0000000000005"]
+        self.assertEqual(image["saved"], os.path.join(self.dir, "AAA0000000000005.jpeg"))
+        self.assertNotIn("error", image)
+        with open(image["saved"], "rb") as fh:
             self.assertEqual(fh.read(), b"jpeg-bytes")
-        missing = items["AAA0000000000006"]["save"]
-        self.assertEqual(missing["status"], "not-stored")
-        self.assertIn("--download-media", missing["reason"])
+        self.assertEqual(items["AAA0000000000006"]["error"], {"message": CDN_403, "code": 13})
+        self.assertNotIn("saved", items["AAA0000000000006"])
+        self.assertIn("HTTP 404", items["AAA0000000000008"]["error"]["message"])
         self.assertEqual(sorted(os.listdir(self.dir)), ["AAA0000000000005.jpeg"])
-        self.assertNotIn("sessions.get", transport.routes())
-        self.assertEqual({c["query"].get("downloadMedia") for c in transport.calls if "downloadMedia" in c["query"]},
-                         {"false"})
-        self.assertIn('"saveMedia"', err)
+        self.assertEqual([c["path"] for c in transport.calls if c["route"] == "files.get"],
+                         ["/api/files/" + IMAGE, "/api/files/default/AAA0000000000008.jpeg"])
+        self.assertIn('"saveMedia": {"saved": 1, "errors": 2}', err)
+        self.assertNotIn("waha-mcp.example.test", out + err)
 
-    def test_existing_files_skipped_unless_force(self):
+    def test_existing_file_is_overwritten(self):
         target = os.path.join(self.dir, "AAA0000000000005.jpeg")
         with open(target, "wb") as fh:
             fh.write(b"old")
-        code, out, err, transport, _ = self.run_save()
+        code, out, err, _, _ = run_cli(["messages", "list", GROUP, "--save-media", self.dir, "--no-names"],
+                                       FakeWaha(files={IMAGE: b"new"}))
         self.assertEqual(code, 0, err)
-        self.assertEqual(media_by_raw_id(out)["AAA0000000000005"]["save"]["status"], "exists")
-        self.assertNotIn("/api/files/" + IMAGE, [c["path"] for c in transport.calls])
         with open(target, "rb") as fh:
-            self.assertEqual(fh.read(), b"old")
+            self.assertEqual(fh.read(), b"new")
 
-        code, out, err, _, _ = self.run_save("--force")
-        self.assertEqual(code, 0, err)
-        self.assertEqual(media_by_raw_id(out)["AAA0000000000005"]["save"]["status"], "saved")
-        with open(target, "rb") as fh:
-            self.assertEqual(fh.read(), b"jpeg-bytes")
-
-    def test_media_types_filter(self):
-        code, out, err, transport, _ = self.run_save("--media-types", "application/")
-        self.assertEqual(code, 0, err)
-        self.assertEqual(media_by_raw_id(out)["AAA0000000000005"]["save"], {"status": "filtered"})
-        self.assertNotIn("/api/files/" + IMAGE, [c["path"] for c in transport.calls])
-
-    def test_with_download_media_fetches_only_missing_files(self):
-        waha = FakeWaha(files={IMAGE: b"jpeg-bytes"})
+    def test_failures_do_not_abort(self):
+        waha = FakeWaha(files={IMAGE: b"jpeg", DOC: b"%PDF"})
         original = waha.__call__
 
         def handler(route, path, query):
-            if route == "chats.message" and query.get("downloadMedia") == "true":
-                waha.files[DOC] = b"%PDF"
-                status, msg = original(route, path, query)
-                msg["media"] = {"url": f"{CAPABILITY_BASE}/api/files/{DOC}", "mimetype": "application/pdf",
-                                "filename": "report.pdf"}
-                return status, msg
-            return original(route, path, query)
+            if route == "files.get":
+                raise OSError("connection reset")
+            status, body = original(route, path, query)
+            if route == "chats.messages":
+                doc = next(m for m in body if m["id"].endswith("AAA0000000000006_90000000000001@lid"))
+                doc["media"]["url"] = f"{CAPABILITY_BASE}/api/files/default/../../etc/passwd"
+                text = next(m for m in body if "AAA0000000000007" in m["id"])
+                text["hasMedia"] = True  # WAHA's media processing failed outright: media is null
+            return status, body
 
-        code, out, err, transport, clock = run_cli(
-            ["messages", "list", GROUP, "--save-media", self.dir, "--download-media", "--no-names"], handler)
+        code, out, err, transport, _ = run_cli(["messages", "list", GROUP, "--save-media", self.dir, "--no-names"],
+                                               handler)
         self.assertEqual(code, 0, err)
-        cdn = [c for c in transport.calls if c["query"].get("downloadMedia") == "true"]
-        self.assertEqual(len(cdn), 1)
-        self.assertIn("AAA0000000000006", cdn[0]["path"])
-        self.assertIn("sessions.get", transport.routes())  # preflight before the CDN-capable request
-        self.assertIn(2.0, clock.sleeps)
         items = media_by_raw_id(out)
-        self.assertEqual(items["AAA0000000000005"]["save"]["source"], "stored")
-        doc = items["AAA0000000000006"]
-        self.assertEqual((doc["save"]["status"], doc["save"]["source"], doc["fetch"]), ("saved", "downloadMedia", "ok"))
-        self.assertEqual(doc["url"], "files/default/AAA0000000000006.pdf")
-        self.assertNotIn("waha-mcp.example.test", out + err)
-        self.assertEqual(sorted(os.listdir(self.dir)), ["AAA0000000000005.jpeg", "AAA0000000000006.pdf"])
-
-    def test_with_download_media_stops_after_repeated_errors(self):
-        docs = [json.loads(json.dumps(FakeWaha().messages[5])) for _ in range(4)]
-        for i, d in enumerate(docs):
-            raw = f"DOC000000000000{i}"
-            d["_data"]["Info"]["ID"] = raw
-            d["id"] = d["id"].replace("AAA0000000000006", raw)
-        waha = FakeWaha(messages=docs, files={})
-        original = waha.__call__
-
-        def handler(route, path, query):
-            if route == "chats.message" and query.get("downloadMedia") == "true":
-                return 200, {"media": {"url": None, "error": {"details": "Error: 403 forbidden\n at stack"}}}
-            return original(route, path, query)
-
-        code, out, err, transport, _ = run_cli(
-            ["messages", "list", GROUP, "--save-media", self.dir, "--download-media", "--no-names"], handler)
-        self.assertEqual(code, 0, err)
-        self.assertEqual(len([c for c in transport.calls if c["query"].get("downloadMedia") == "true"]), 2)
-        statuses = [m["media"]["save"]["status"] for m in json.loads(out)]
-        self.assertEqual(sorted(statuses), ["error", "error", "skipped", "skipped"])
-        self.assertIn("consecutive media errors", err)
+        self.assertIn("network error", items["AAA0000000000005"]["error"]["message"])
+        self.assertIn("refused by read-only allowlist", items["AAA0000000000006"]["error"]["message"])
+        self.assertEqual(items["AAA0000000000007"], {"error": {"message": "WAHA returned no media URL"}})
+        self.assertIn('"saveMedia": {"saved": 0, "errors": 3}', err)
+        self.assertEqual([c["path"] for c in transport.calls if c["route"] == "files.get"], ["/api/files/" + IMAGE])
         self.assertEqual(os.listdir(self.dir), [])
 
     def test_missing_directory_fails_before_any_request(self):
@@ -151,12 +116,68 @@ class SaveMediaTests(unittest.TestCase):
         self.assertEqual(code, 8)
         self.assertEqual(transport.calls, [])
 
-    def test_force_and_media_types_need_an_action(self):
-        for extra in (["--force"], ["--media-types", "image/"]):
-            with self.subTest(extra):
-                code, _, _, transport, _ = run_cli(["messages", "list", GROUP, *extra], FakeWaha())
-                self.assertEqual(code, 2)
-                self.assertEqual(transport.calls, [])
+
+class AttachmentTests(unittest.TestCase):
+    def test_saves_into_directory_or_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, transport, _ = run_cli(["attachment", "AAA0000000000005", "--chat", GROUP, "-o", tmp],
+                                                   FakeWaha(files={IMAGE: b"jpeg"}))
+            self.assertEqual(code, 0, err)
+            result = json.loads(out)
+            self.assertEqual(result["media"]["saved"], os.path.join(tmp, "AAA0000000000005.jpeg"))
+            self.assertEqual(result["media"]["url"], "files/" + IMAGE)
+            self.assertEqual(result["chatId"], GROUP)
+            self.assertEqual([c["route"] for c in transport.calls if c["route"] in ("chats.message", "files.get")],
+                             ["chats.message", "files.get"])
+
+            dest = os.path.join(tmp, "photo.jpg")
+            with open(dest, "wb") as fh:
+                fh.write(b"old")
+            code, out, err, _, _ = run_cli(["attachment", f"false_{GROUP}_AAA0000000000005_90000000000005@lid", "-o", dest],
+                                           FakeWaha(files={IMAGE: b"jpeg"}))
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["media"]["saved"], dest)
+            with open(dest, "rb") as fh:
+                self.assertEqual(fh.read(), b"jpeg")
+
+    def test_failed_download_exits_7_with_redacted_url(self):
+        waha = FakeWaha(files={IMAGE: b"jpeg"})
+
+        def handler(route, path, query):
+            return (404, {"message": "Not Found"}) if route == "files.get" else waha(route, path, query)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, _, _ = run_cli(["attachment", "AAA0000000000005", "--chat", GROUP, "-o", tmp], handler)
+            self.assertEqual(os.listdir(tmp), [])
+        self.assertEqual(code, 7)
+        error = json.loads(err)["error"]
+        self.assertEqual(error["media"]["url"], "files/" + IMAGE)
+        self.assertIn("HTTP 404", error["media"]["error"]["message"])
+        self.assertNotIn("waha-mcp.example.test", err)
+        self.assertNotIn("0123456789abcdef0123456789abcdef", err)
+
+    def test_media_error_exits_7_without_saving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, err, transport, _ = run_cli(["attachment", "AAA0000000000006", "--chat", GROUP, "-o", tmp],
+                                                   FakeWaha())
+            self.assertEqual(os.listdir(tmp), [])
+        self.assertEqual(code, 7)
+        self.assertEqual(out, "")
+        error = json.loads(err)["error"]
+        self.assertEqual(error["media"]["error"], {"message": CDN_403, "code": 13})
+        self.assertNotIn("files.get", transport.routes())
+
+    def test_message_without_media(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, err, _, _ = run_cli(["attachment", "AAA0000000000001", "--chat", ALICE_PN, "-o", tmp], FakeWaha())
+        self.assertEqual(code, 7, err)
+        self.assertIn("no media", err)
+
+    def test_missing_output_directory_fails_before_any_request(self):
+        code, _, _, transport, _ = run_cli(["attachment", "AAA0000000000005", "--chat", GROUP,
+                                            "-o", "/nonexistent/dir/x.jpg"], FakeWaha())
+        self.assertEqual(code, 8)
+        self.assertEqual(transport.calls, [])
 
 
 if __name__ == "__main__":

@@ -1,9 +1,8 @@
 """The only network layer in this tool.
 
 Every request goes through allowlist.check_request() before a socket is
-opened. Requests are strictly sequential with a minimum gap, requests that may
-make WAHA fetch from WhatsApp's CDN get a 2 s gap, redirects are never
-followed, and no proxy is used (plain http.client to the loopback origin).
+opened. Requests are strictly sequential with a minimum gap, redirects are
+never followed, and no proxy is used (plain http.client to the loopback origin).
 """
 
 import http.client
@@ -69,7 +68,6 @@ class ReadOnlyClient:
         self.base_url = config.base_url
         self._key = config.api_key
         self.min_interval = config.min_interval
-        self.media_interval = config.media_interval
         self.redactor = redactor
         self.transport = transport or HttpTransport(config.timeout)
         self._clock = clock
@@ -107,13 +105,10 @@ class ReadOnlyClient:
         learn_prefixes(self.redactor, data)
         return data
 
-    def download_file(self, session, file_name, dest_path, overwrite=False):
-        """GET /api/files/<session>/<file> into dest_path. Returns bytes written, or None on 404."""
-        resp, checked = self._send(self.url(["api", "files", session, file_name]), allow_404=True)
-        if resp is None:
-            return None
-        dest_dir = os.path.dirname(os.path.abspath(dest_path))
-        fd, tmp = tempfile.mkstemp(prefix=".waha-cli-", dir=dest_dir)
+    def download_file(self, files_path, dest_path):
+        """GET /api/files/<files_path> into dest_path, replacing any existing file. Returns bytes written."""
+        resp, _ = self._send(self.url(["api", "files", *files_path.split("/")]))
+        fd, tmp = tempfile.mkstemp(prefix=".waha-cli-", dir=os.path.dirname(os.path.abspath(dest_path)))
         written = 0
         try:
             with os.fdopen(fd, "wb") as out:
@@ -123,19 +118,7 @@ class ReadOnlyClient:
                         break
                     out.write(chunk)
                     written += len(chunk)
-            if overwrite:
-                os.replace(tmp, dest_path)
-            else:
-                try:
-                    os.link(tmp, dest_path)  # atomic "create if absent"
-                except FileExistsError:
-                    raise
-                except OSError:  # filesystem without hard links
-                    if os.path.exists(dest_path):
-                        raise FileExistsError(dest_path) from None
-                    os.replace(tmp, dest_path)
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
+            os.replace(tmp, dest_path)
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -144,18 +127,17 @@ class ReadOnlyClient:
             resp.close()
         return written
 
-    def _send(self, url, allow_404=False):
+    def _send(self, url):
         # Guard first: nothing below runs for a refused request.
         checked = allowlist.check_request("GET", url, self.base_url)
-        may_fetch_media = checked.route.may_fetch_media(checked.query)
         headers = {
             "X-Api-Key": self._key,
             "Accept": "*/*" if checked.route.binary else "application/json",
             "User-Agent": USER_AGENT,
         }
-        attempts = 1 if may_fetch_media else 2  # never retry a request that may hit the CDN
+        attempts = 2  # one retry on RETRY_STATUSES
         for attempt in range(attempts):
-            self._pace(self.media_interval if may_fetch_media else self.min_interval)
+            self._pace()
             try:
                 self.request_log.append((checked.route.id, checked.target))
                 resp = self.transport.open(checked, headers)
@@ -167,9 +149,6 @@ class ReadOnlyClient:
                 self._last_end = self._clock()
             if 200 <= resp.status < 300:
                 return resp, checked
-            if resp.status == 404 and allow_404:
-                resp.close()
-                return None, checked
             if resp.status in RETRY_STATUSES and attempt + 1 < attempts:
                 resp.close()
                 self._sleep(2.0)
@@ -178,10 +157,10 @@ class ReadOnlyClient:
             raise HttpError(resp.status, checked.route.id, self.redactor.text(detail))
         raise AssertionError("unreachable")
 
-    def _pace(self, interval):
+    def _pace(self):
         if self._last_end is None:
             return
-        wait = self._last_end + interval - self._clock()
+        wait = self._last_end + self.min_interval - self._clock()
         if wait > 0:
             self._sleep(wait)
 

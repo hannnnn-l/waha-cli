@@ -19,7 +19,9 @@ DEFAULT_ENV_FILE = Path.home() / "Code" / "waha" / ".env"
 DEFAULT_BASE_URL = "http://127.0.0.1:3001"
 DEFAULT_SESSION = "default"
 DEFAULT_MIN_INTERVAL = 0.25  # seconds between any two requests
-MEDIA_MIN_INTERVAL = 2.0  # seconds between requests that may fetch from WhatsApp's CDN
+# Per-request socket timeout. A message page returns only after WAHA has fetched every missing
+# attachment on it, each bounded by WAHA's own 10-minute DownloadMedia deadline.
+DEFAULT_TIMEOUT = 600.0
 DEFAULT_PAGE_SIZE = 1000  # items per request when a listing is paged (allowlist maximum)
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -110,7 +112,6 @@ class Config:
     session: str
     env_file: Path
     min_interval: float
-    media_interval: float
     timeout: float
     _key: str = field(repr=False, default="")
     page_size: int = DEFAULT_PAGE_SIZE
@@ -129,7 +130,7 @@ def load_config(env=None, require_key=True):
       WAHA_CLI_BASE_URL       loopback origin (default http://127.0.0.1:3001)
       WAHA_CLI_SESSION        session name (default "default")
       WAHA_CLI_MIN_INTERVAL   seconds between requests (default 0.25, min 0.1)
-      WAHA_CLI_TIMEOUT        per-request timeout seconds (default 120)
+      WAHA_CLI_TIMEOUT        per-request timeout seconds (default 600)
       WAHA_CLI_PAGE_SIZE      items per request when paging (default and max 1000)
     """
     env = os.environ if env is None else env
@@ -146,8 +147,7 @@ def load_config(env=None, require_key=True):
         session=env.get("WAHA_CLI_SESSION") or DEFAULT_SESSION,
         env_file=env_file,
         min_interval=_float_env(env, "WAHA_CLI_MIN_INTERVAL", DEFAULT_MIN_INTERVAL, 0.1),
-        media_interval=MEDIA_MIN_INTERVAL,
-        timeout=_float_env(env, "WAHA_CLI_TIMEOUT", 120.0, 5.0),
+        timeout=_float_env(env, "WAHA_CLI_TIMEOUT", DEFAULT_TIMEOUT, 5.0),
         page_size=_int_env(env, "WAHA_CLI_PAGE_SIZE", DEFAULT_PAGE_SIZE, 1, DEFAULT_PAGE_SIZE),
         _key=key,
     )
