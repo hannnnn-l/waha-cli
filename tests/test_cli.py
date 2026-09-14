@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import tempfile
@@ -66,7 +67,8 @@ class DownloadMediaIsAlwaysExplicit(unittest.TestCase):
         code, _, err, transport, _ = run_cli(["messages", "get", "3EB0000000000000000A"])
         self.assertEqual(code, 2)
         self.assertEqual(transport.calls, [])
-        code, _, err, transport, _ = run_cli(["messages", "get", "3EB0000000000000000A", "--chat", CHAT])
+        code, _, err, transport, _ = run_cli(["messages", "get", "3EB0000000000000000A", "--chat", CHAT],
+                                             lambda r, p, q: (200, message(10)))
         self.assertEqual(code, 0, err)
         self.assertEqual(transport.calls[0]["path"], f"/api/default/chats/{CHAT}/messages/3EB0000000000000000A")
 
@@ -84,7 +86,7 @@ class DownloadMediaIsAlwaysExplicit(unittest.TestCase):
             raise AssertionError(route)
 
         code, out, err, transport, clock = run_cli(
-            ["messages", "list", CHAT, "--download-media", "--media-types", "image/,video/"], handler
+            ["messages", "list", CHAT, "--download-media", "--media-types", "image/,video/", "--no-names"], handler
         )
         self.assertEqual(code, 0, err)
         self.assertEqual(transport.routes(), ["chats.messages", "sessions.get", "chats.message", "chats.message"])
@@ -306,6 +308,63 @@ class KeyAndRedactionEndToEnd(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(transport.calls, [])
         self.assertTrue(all(r["method"] == "GET" for r in json.loads(out)))
+
+
+class GuaranteesAcrossNewFeatures(unittest.TestCase):
+    """Names, existence checks, paging and --save-media keep the read-only guarantees."""
+
+    def test_sweep(self):
+        from tests.fakes import ALICE_PN, FakeWaha
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cases = [
+                ["messages", "list", "all", "--all-pages"],
+                ["messages", "list", ALICE_PN, "--limit", "7"],
+                ["messages", "list", "000@c.us"],
+                ["messages", "list", GROUP, "--save-media", tmp],
+                ["messages", "get", "AAA0000000000001", "--chat", ALICE_PN],
+                ["-H", "messages", "list", "all"],
+                ["contacts", "list", "--all-pages", "--sort-by", "name"],
+                ["contacts", "get", "61400000003@c.us"],
+                ["groups", "list", "--all-pages"],
+                ["chats", "list", "--limit", "5"],
+            ]
+            for argv in cases:
+                with self.subTest(argv):
+                    waha = FakeWaha(files={"default/AAA0000000000005.jpeg": f"{CAPABILITY_BASE}/x".encode()})
+                    for m in waha.messages:
+                        if m["media"]:
+                            m["media"]["url"] = f"{CAPABILITY_BASE}/api/files/default/leak.jpeg"
+                    code, out, err, transport, _ = run_cli(argv, waha, env_extra={"WAHA_CLI_PAGE_SIZE": "3"})
+                    self.assertIn(code, (0, 9), err)
+                    for call in transport.calls:
+                        self.assertEqual(call["headers"]["X-Api-Key"], TEST_KEY)
+                        self.assertNotIn(TEST_KEY, call["target"])
+                        if call["route"] == "chats.messages":
+                            self.assertEqual(call["query"]["downloadMedia"], "false")
+                            self.assertLessEqual(int(call["query"]["limit"]), 1000)
+                        if call["route"] == "chats.message":
+                            self.assertEqual(call["query"]["downloadMedia"], "false")
+                    self.assertNotIn(TEST_KEY, out + err)
+                    self.assertNotIn("waha-mcp.example.test", out + err)
+                    self.assertNotIn("0123456789abcdef0123456789abcdef", out + err)
+
+    def test_directory_sources_go_through_the_guard(self):
+        from waha_cli import allowlist
+        from waha_cli.cli import Context
+        from waha_cli.client import ReadOnlyClient
+        from waha_cli.config import Config
+        from waha_cli.redact import Redactor
+
+        from tests.fakes import FakeTransport
+
+        transport = FakeTransport()
+        client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", None, 0.1, 2.0, 5.0, TEST_KEY),
+                                Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
+        ctx = Context(client, Redactor([TEST_KEY]), io.StringIO())
+        with self.assertRaises(allowlist.GuardError):
+            ctx.directory("sessions").phone("90000000000002@lid")  # reserved session name
+        self.assertEqual(transport.calls, [])
 
 
 class CommandUrls(unittest.TestCase):

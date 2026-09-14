@@ -5,14 +5,17 @@ import json
 import os
 import re
 import sys
+import time
 
-from . import allowlist, media, output
+from . import allowlist, groups, media, output, paging
 from .client import HttpError, NetworkError, ReadOnlyClient
-from .config import ConfigError, load_config
+from .config import DEFAULT_PAGE_SIZE, ConfigError, load_config
+from .directory import Directory, is_group, is_lid, normalize_jid
 from .redact import Redactor, local_file_ref
 from .timeparse import TimeParseError, parse_time
 
 EXIT_GUARD, EXIT_HTTP, EXIT_NETWORK, EXIT_CONFIG, EXIT_MEDIA, EXIT_IO, EXIT_USAGE = 3, 4, 5, 6, 7, 8, 2
+EXIT_NOT_FOUND = 9
 
 # Consecutive per-message media failures after which a listing stops fetching.
 DEFAULT_MAX_MEDIA_ERRORS = 2
@@ -73,6 +76,22 @@ def _resolve_chat(args):
     return _checked("chatId", chat)
 
 
+def _page_args(args):
+    """Fill the listing's default --limit; --limit and --all-pages are alternatives."""
+    if args.all_pages and args.limit is not None:
+        raise CliError("use either --limit or --all-pages", EXIT_USAGE)
+    if args.limit is None:
+        args.limit = args.default_limit
+
+
+def _listing(ctx, segments, query, args, **kwargs):
+    data, stats = paging.fetch(ctx.client, segments, query, limit=args.limit, offset=args.offset,
+                               all_pages=args.all_pages, page_size=ctx.page_size, **kwargs)
+    if stats:
+        ctx.notice({"paging": stats})
+    return data
+
+
 def _strip_raw(value):
     if isinstance(value, list):
         return [_strip_raw(v) for v in value]
@@ -100,12 +119,86 @@ def _error_gist(err):
     return {"message": str(err)[:300]}
 
 
-def _prepare_messages(data, args):
-    items = data if isinstance(data, list) else [data]
-    for m in items:
-        if isinstance(m, dict) and not args.raw:
-            _summarise_media_errors(m)
-    return data if args.raw else _strip_raw(data)
+def _prepare_messages(ctx, session, data, args):
+    """Unless --raw: media error gists, attachment info, names (unless --no-names), then drop _data."""
+    if args.raw:
+        return data
+    directory = None if getattr(args, "no_names", False) else ctx.directory(session)
+    for m in data if isinstance(data, list) else [data]:
+        if not isinstance(m, dict):
+            continue
+        _summarise_media_errors(m)
+        info = media.media_info(m, session)
+        if info:
+            target = _media_of(m)
+            target["file"] = info["file"]
+            if target.get("filename") is None:
+                target["filename"] = info.get("filename")
+            target["size"] = info.get("size")
+        if directory:
+            directory.enrich_message(m)
+    if directory and directory.unavailable:
+        ctx.notice({"names": {"unavailable": sorted(directory.unavailable)}})
+    return _strip_raw(data)
+
+
+def _message_chat(msg):
+    info = ((msg.get("_data") or {}).get("Info") or {}) if isinstance(msg, dict) else {}
+    chat = normalize_jid(info.get("Chat")) if isinstance(info, dict) else None
+    return chat or normalize_jid(media.chat_id_from_message_id(msg.get("id") if isinstance(msg, dict) else None))
+
+
+def _unknown_chat(ctx, session, chat):
+    directory = ctx.directory(session)
+    extra = {"chatId": chat}
+    message = "unknown chat: no chat with this id in WAHA's store"
+    if not is_group(chat) and directory.is_known_contact(chat):
+        extra["knownContact"] = True
+        message += " (a saved contact, but no messages are stored for it)"
+    return CliError(message, EXIT_NOT_FOUND, **extra)
+
+
+def _require_known_chat(ctx, session, chat, args):
+    """For an empty listing: exit non-zero unless the chat exists (listed chat or joined group)."""
+    directory = ctx.directory(session)
+    if not directory.chat_known(chat):
+        raise _unknown_chat(ctx, session, chat)
+    if getattr(args, "no_merge", False) and not is_group(chat):
+        ctx.notice({"hint": "no messages under this exact id; with --no-merge the @c.us and @lid ids of one "
+                            "contact are separate chats (direct chats are usually stored under @lid)",
+                    "equivalentIds": sorted(directory.equivalents(chat) - {normalize_jid(chat)})})
+
+
+def _fetch_in_chat(ctx, session, chat, args, download):
+    """Fetch a message; with --chat, first check the chat exists and holds this message.
+
+    WAHA looks messages up by raw id only and ignores the chat in the path, so the
+    check is done here, from allowlisted store reads, before any downloadMedia=true request.
+    """
+    if not getattr(args, "chat", None):
+        return fetch_message(ctx, session, chat, args.message_id, args, download)
+    try:
+        msg = fetch_message(ctx, session, chat, args.message_id, args, download=False)
+    except HttpError:
+        if not ctx.directory(session).chat_known(chat):
+            raise _unknown_chat(ctx, session, chat) from None
+        raise
+    actual = _message_chat(msg)
+    directory = ctx.directory(session)
+    if not (actual and directory.same_chat(actual, chat)):
+        if not directory.chat_known(chat):
+            raise _unknown_chat(ctx, session, chat)
+        if actual:
+            raise CliError("message is not in the given chat", EXIT_NOT_FOUND, chatId=chat, messageChatId=actual)
+    if download:
+        return fetch_message(ctx, session, chat, args.message_id, args, download=True)
+    return msg
+
+
+def _save_dir(path):
+    if not os.path.isdir(path):
+        raise CliError(f"--save-media directory does not exist: {path}", EXIT_IO)
+    return os.path.abspath(path)
 
 
 # --------------------------------------------------------------- commands
@@ -147,14 +240,16 @@ def cmd_me(ctx, args):
 
 
 def cmd_chats_list(ctx, args):
+    session = _session(args)
+    _page_args(args)
     query = {
-        "limit": args.limit,
-        "offset": args.offset,
+        "limit": None,
+        "offset": None,
         "sortBy": args.sort_by,
         "sortOrder": args.sort_order,
         "merge": False if args.no_merge else None,
     }
-    return ctx.client.get_json(["api", _session(args), "chats"], query), "chats"
+    return _listing(ctx, ["api", session, "chats"], query, args), "chats"
 
 
 def _message_query(args, download):
@@ -175,24 +270,41 @@ def fetch_message(ctx, session, chat_id, message_id, args, download):
 def cmd_messages_list(ctx, args):
     session = _session(args)
     chat = args.chat_id if args.chat_id == "all" else _checked("chatId", args.chat_id)
-    if args.media_types and not args.download_media:
-        raise CliError("--media-types only applies with --download-media", EXIT_USAGE)
+    _page_args(args)
+    if args.media_types and not (args.download_media or args.save_media):
+        raise CliError("--media-types only applies with --download-media or --save-media", EXIT_USAGE)
+    if args.force and not args.save_media:
+        raise CliError("--force only applies with --save-media", EXIT_USAGE)
+    save_dir = _save_dir(args.save_media) if args.save_media else None
+    until = args.until
+    if until is None and paging.needs_paging(args.limit, args.all_pages, ctx.page_size):
+        # Pin the upper bound so messages arriving while paging don't shift the offsets.
+        until = int(ctx.now())
     query = {
-        "limit": args.limit,
-        "offset": args.offset,
+        "limit": None,
+        "offset": None,
         "sortBy": "timestamp",
         "sortOrder": args.sort_order,
-        "downloadMedia": False,  # listings never ask WAHA to download; see fetch loop below
+        "downloadMedia": False,  # listings never ask WAHA to download; see the per-message loops below
         "filter.timestamp.gte": args.since,
-        "filter.timestamp.lte": args.until,
+        "filter.timestamp.lte": until,
         "filter.fromMe": args.from_me,
         "filter.ack": args.ack,
         "merge": False if args.no_merge else None,
     }
-    messages = ctx.client.get_json(["api", session, "chats", chat, "messages"], query)
-    if args.download_media and isinstance(messages, list):
-        _fetch_listing_media(ctx, session, messages, args)
-    return _prepare_messages(messages, args), "messages"
+    messages, stats = paging.fetch(ctx.client, ["api", session, "chats", chat, "messages"], query,
+                                   limit=args.limit, offset=args.offset, all_pages=args.all_pages,
+                                   page_size=ctx.page_size, short_page_ends=False)
+    if stats:
+        ctx.notice({"paging": {**stats, "until": until}})
+    if chat != "all" and messages == []:
+        _require_known_chat(ctx, session, chat, args)
+    if isinstance(messages, list):
+        if save_dir:
+            _save_listing_media(ctx, session, messages, args, save_dir)
+        elif args.download_media:
+            _fetch_listing_media(ctx, session, messages, args)
+    return _prepare_messages(ctx, session, messages, args), "messages"
 
 
 def _fetch_listing_media(ctx, session, messages, args):
@@ -215,14 +327,7 @@ def _fetch_listing_media(ctx, session, messages, args):
                 _media_of(m)["fetch"] = "skipped"
                 summary["skipped"] += 1
                 continue
-            try:
-                fresh = fetch_message(ctx, session, chat_id, mid, args, download=True)
-            except (HttpError, NetworkError) as exc:
-                fresh = {"media": {**_media_of(m), "url": None, "error": {"message": str(exc)}}}
-            fresh_media = (fresh or {}).get("media") or {}
-            m["media"] = fresh_media
-            if isinstance(fresh, dict) and "replyTo" in fresh:
-                m["replyTo"] = fresh["replyTo"]
+            fresh, fresh_media = _fetch_fresh_media(ctx, session, chat_id, mid, m, args)
             if fresh_media.get("url"):
                 fresh_media["fetch"] = "ok"
                 summary["ok"] += 1
@@ -231,13 +336,124 @@ def _fetch_listing_media(ctx, session, messages, args):
             fresh_media["fetch"] = "error"
             summary["error"] += 1
             consecutive += 1
-            text = json.dumps(fresh_media.get("error"), default=str)
-            if _STOP_CODES.search(text):
-                stop = "WhatsApp error 463/475"
-            elif consecutive >= args.max_media_errors:
-                stop = f"{consecutive} consecutive media errors"
+            stop = _stop_reason(fresh_media, consecutive, args)
         summary["stopped"] = stop or None
     ctx.notice({"mediaFetch": summary})
+
+
+def _fetch_fresh_media(ctx, session, chat_id, mid, m, args):
+    """Re-read one listed message with downloadMedia=true and put its media back on the listed message."""
+    try:
+        fresh = fetch_message(ctx, session, chat_id, mid, args, download=True)
+    except (HttpError, NetworkError) as exc:
+        fresh = {"media": {**_media_of(m), "url": None, "error": {"message": str(exc)}}}
+    fresh_media = (fresh or {}).get("media") or {}
+    m["media"] = fresh_media
+    if isinstance(fresh, dict) and "replyTo" in fresh:
+        m["replyTo"] = fresh["replyTo"]
+    return fresh, fresh_media
+
+
+def _stop_reason(fresh_media, consecutive, args):
+    if _STOP_CODES.search(json.dumps(fresh_media.get("error"), default=str)):
+        return "WhatsApp error 463/475"
+    if consecutive >= args.max_media_errors:
+        return f"{consecutive} consecutive media errors"
+    return None
+
+
+def _save_listing_media(ctx, session, messages, args, save_dir):
+    """Save the listed messages' attachments into save_dir as <Info.ID>.<ext>.
+
+    Stored files only, unless --download-media: then a message whose file isn't
+    stored is re-read with downloadMedia=true (preflight, >= 2 s apart, same stop
+    rules as the listing fetch). Existing files are left alone unless --force.
+    Each media message gets media.save = {status, path?, source?, bytes?, reason?}.
+    """
+    summary = {"candidates": 0, "saved": 0, "exists": 0, "notStored": 0, "error": 0, "skipped": 0,
+               "filtered": 0, "stopped": None}
+    stop, preflight_done, consecutive = None, False, 0
+    for m in messages:
+        if not isinstance(m, dict) or not m.get("hasMedia"):
+            continue
+        if not media.matches_mimetype_prefixes(_media_of(m).get("mimetype"), args.media_types):
+            _media_of(m)["save"] = {"status": "filtered"}
+            summary["filtered"] += 1
+            continue
+        summary["candidates"] += 1
+        names = [n for n in media.stored_file_candidates(m) if allowlist.SEGMENT["file"](n)]
+        if not names:
+            _media_of(m)["save"] = {"status": "error", "reason": "no usable message id to derive the file name"}
+            summary["error"] += 1
+            continue
+        existing = next((n for n in names if os.path.lexists(os.path.join(save_dir, n))), None)
+        if existing and not args.force:
+            _media_of(m)["save"] = {"status": "exists", "path": os.path.join(save_dir, existing),
+                                    "reason": "file already exists (use --force to overwrite)"}
+            summary["exists"] += 1
+            continue
+
+        result = None
+        for name in names:
+            result = _save_file(ctx, session, name, save_dir, args.force, "stored")
+            if result:
+                break
+        if result:
+            _media_of(m)["save"] = result
+            summary["saved" if result["status"] == "saved" else "exists"] += 1
+            continue
+        if not args.download_media:
+            _media_of(m)["save"] = {"status": "not-stored",
+                                    "reason": "not stored by WAHA; add --download-media to fetch it from WhatsApp"}
+            summary["notStored"] += 1
+            continue
+
+        if not preflight_done:
+            stop, preflight_done = _media_preflight(ctx, session), True
+        mid = m.get("id") if isinstance(m.get("id"), str) else ""
+        chat_id = media.chat_id_from_message_id(mid)
+        if stop or not chat_id or not allowlist.is_chat_id(chat_id) or not allowlist.is_message_id(mid):
+            _media_of(m)["fetch"] = "skipped"
+            _media_of(m)["save"] = {"status": "skipped", "reason": stop or "message id can't be re-read"}
+            summary["skipped"] += 1
+            continue
+        _, fresh_media = _fetch_fresh_media(ctx, session, chat_id, mid, m, args)
+        ref = local_file_ref(fresh_media.get("url"))
+        parts = ref.split("/") if ref else []
+        result = None
+        if len(parts) == 3 and parts[1] == session and allowlist.SEGMENT["file"](parts[2]):
+            result = _save_file(ctx, session, parts[2], save_dir, args.force, "downloadMedia")
+            reason = "WAHA reported a media URL but the file was not found"
+        elif ref:
+            reason = "WAHA returned an unexpected media file reference"
+        else:
+            error = fresh_media.get("error")
+            reason = (_error_gist(error) if error else {"message": "WAHA returned no media URL"})["message"]
+        if result:
+            fresh_media["fetch"] = "ok"
+            fresh_media["save"] = result
+            summary["saved" if result["status"] == "saved" else "exists"] += 1
+            consecutive = 0
+            continue
+        fresh_media["fetch"] = "error"
+        fresh_media["save"] = {"status": "error", "reason": reason}
+        summary["error"] += 1
+        consecutive += 1
+        stop = _stop_reason(fresh_media, consecutive, args)
+    summary["stopped"] = stop
+    ctx.notice({"saveMedia": summary})
+
+
+def _save_file(ctx, session, name, save_dir, force, source):
+    """GET files/<session>/<name> into save_dir. None when WAHA doesn't have the file."""
+    target = os.path.join(save_dir, name)
+    try:
+        written = ctx.client.download_file(session, name, target, overwrite=force)
+    except FileExistsError:
+        return {"status": "exists", "path": target, "reason": "file already exists (use --force to overwrite)"}
+    if written is None:
+        return None
+    return {"status": "saved", "path": target, "source": source, "file": f"files/{session}/{name}", "bytes": written}
 
 
 def _media_of(message):
@@ -266,34 +482,61 @@ def cmd_messages_get(ctx, args):
     chat = _resolve_chat(args)
     if args.media_types and not args.download_media:
         raise CliError("--media-types only applies with --download-media", EXIT_USAGE)
-    msg = fetch_message(ctx, session, chat, args.message_id, args, download=args.download_media)
-    return _prepare_messages(msg, args), "messages"
+    msg = _fetch_in_chat(ctx, session, chat, args, download=args.download_media)
+    return _prepare_messages(ctx, session, msg, args), "messages"
 
 
 def cmd_contacts_list(ctx, args):
+    session = _session(args)
+    _page_args(args)
     query = {
-        "session": _session(args),
-        "limit": args.limit,
-        "offset": args.offset,
+        "session": session,
+        "limit": None,
+        "offset": None,
         "sortBy": args.sort_by,
         "sortOrder": args.sort_order,
     }
-    return ctx.client.get_json(["api", "contacts", "all"], query), "contacts"
+    if args.sort_by == "name" and paging.needs_paging(args.limit, args.all_pages, ctx.page_size):
+        # GOWS sorts by name with an unstable sort and many contacts share an empty name, so
+        # name-sorted pages can overlap or skip. Page in (stable) id order and sort here instead.
+        rows, stats = paging.fetch(ctx.client, ["api", "contacts", "all"], {**query, "sortBy": None, "sortOrder": None},
+                                   all_pages=True, page_size=ctx.page_size)
+        ctx.notice({"paging": {**stats, "sortedLocally": "name"}})
+        rows = sorted(rows, key=lambda c: (c.get("name") or "") if isinstance(c, dict) else "",
+                      reverse=args.sort_order == "desc")
+        start = args.offset or 0
+        return (rows[start:] if args.all_pages else rows[start:start + args.limit]), "contacts"
+    return _listing(ctx, ["api", "contacts", "all"], query, args), "contacts"
 
 
 def cmd_contacts_get(ctx, args):
-    return ctx.client.get_json(["api", _session(args), "contacts", _checked("contactId", args.contact_id)]), None
+    session = _session(args)
+    contact = _checked("contactId", args.contact_id)
+    data = ctx.client.get_json(["api", session, "contacts", contact])
+    empty = isinstance(data, dict) and not data.get("name") and not data.get("pushname")
+    if empty and (is_lid(contact) or contact.endswith("@c.us")):
+        # The store answers an unknown id with empty names. It keys contacts by @c.us or
+        # @lid, so look for the same person under the other form.
+        directory = ctx.directory(session)
+        alias = None if directory.has_contact(contact) else directory.contact_alias(contact)
+        if alias and allowlist.SEGMENT["contactId"](alias):
+            data = ctx.client.get_json(["api", session, "contacts", alias])
+    return data, None
 
 
 def cmd_groups_list(ctx, args):
+    session = _session(args)
+    _page_args(args)
     query = {
-        "limit": args.limit,
-        "offset": args.offset,
+        "limit": None,
+        "offset": None,
         "sortBy": args.sort_by,
         "sortOrder": args.sort_order,
         "exclude": "participants" if args.exclude_participants else None,
     }
-    return ctx.client.get_json(["api", _session(args), "groups"], query), "groups"
+    data = _listing(ctx, ["api", session, "groups"], query, args,
+                    key=lambda g: (g.get("JID") or g.get("id")) if isinstance(g, dict) else None)
+    return (data if args.raw else groups.groups(data)), "groups"
 
 
 def cmd_groups_count(ctx, args):
@@ -301,12 +544,14 @@ def cmd_groups_count(ctx, args):
 
 
 def cmd_groups_get(ctx, args):
-    return ctx.client.get_json(["api", _session(args), "groups", _checked("groupId", args.group_id)]), None
+    data = ctx.client.get_json(["api", _session(args), "groups", _checked("groupId", args.group_id)])
+    return (data if args.raw else groups.group(data)), None
 
 
 def cmd_groups_participants(ctx, args):
     gid = _checked("groupId", args.group_id)
-    return ctx.client.get_json(["api", _session(args), "groups", gid, "participants", "v2"]), "participants"
+    data = ctx.client.get_json(["api", _session(args), "groups", gid, "participants", "v2"])
+    return (data if args.raw else groups.participants(data)), "participants"
 
 
 def cmd_labels_list(ctx, args):
@@ -324,8 +569,11 @@ def cmd_labels_chats(ctx, args):
 
 
 def cmd_lids_list(ctx, args):
-    query = {"limit": args.limit, "offset": args.offset}
-    return ctx.client.get_json(["api", _session(args), "lids"], query), "lids"
+    session = _session(args)
+    _page_args(args)
+    data = _listing(ctx, ["api", session, "lids"], {"limit": None, "offset": None}, args,
+                    key=lambda r: r.get("lid") if isinstance(r, dict) else None)
+    return data, "lids"
 
 
 def cmd_lids_count(ctx, args):
@@ -346,7 +594,7 @@ def cmd_attachment(ctx, args):
     if dest_name and os.path.exists(dest) and not args.force:
         raise CliError(f"refusing to overwrite existing file: {dest} (use --force)", EXIT_IO)
 
-    msg = fetch_message(ctx, session, chat, args.message_id, args, download=False)
+    msg = _fetch_in_chat(ctx, session, chat, args, download=False)
     if not isinstance(msg, dict) or not msg.get("hasMedia"):
         raise CliError("message has no media", EXIT_MEDIA, messageId=args.message_id)
     info = {
@@ -401,7 +649,9 @@ def build_parser():
     )
     p.add_argument("--session", default=None, help="WAHA session (default: $WAHA_CLI_SESSION or 'default')")
     p.add_argument("-H", "--human", action="store_true", help="human-readable output instead of JSON")
-    p.add_argument("--raw", action="store_true", help="keep WAHA's raw engine payload (_data) in message output")
+    p.add_argument("--raw", action="store_true",
+                   help="WAHA's payload as returned (still redacted): keep _data, no names/attachment info, "
+                        "no group field normalization")
     sub = p.add_subparsers(dest="command", metavar="COMMAND")
     sub.required = True
 
@@ -410,9 +660,12 @@ def build_parser():
         sp.set_defaults(func=func)
         return sp
 
-    def paging(sp, default, maximum=1000):
-        sp.add_argument("--limit", type=_limit(1, maximum), default=default, help=f"max items (default {default}, max {maximum})")
+    def paging_opts(sp, default):
+        sp.add_argument("--limit", type=_limit(1, paging.MAX_TOTAL), default=None,
+                        help=f"max items (default {default}); above {DEFAULT_PAGE_SIZE} the CLI pages automatically")
         sp.add_argument("--offset", type=_limit(0, 10_000_000), default=None, help="items to skip")
+        sp.add_argument("--all-pages", action="store_true", help="page until WAHA has no more items (no --limit)")
+        sp.set_defaults(default_limit=default)
 
     def order(sp):
         sp.add_argument("--sort-order", choices=["asc", "desc"], default=None)
@@ -421,8 +674,10 @@ def build_parser():
         sp.add_argument("--download-media", action="store_true",
                         help="let WAHA fetch attachments missing locally from WhatsApp's CDN (default: never)")
         sp.add_argument("--media-types", type=_mimetype_prefixes, default=None,
-                        help="with --download-media: only these mimetype prefixes, e.g. image/,application/pdf")
+                        help="with --download-media/--save-media: only these mimetype prefixes, e.g. image/,application/pdf")
         sp.add_argument("--no-merge", action="store_true", help="don't merge @lid and @c.us chats of one contact")
+        sp.add_argument("--no-names", action="store_true",
+                        help="don't add chatName/chatPhone/fromName/fromPhone (saves the directory lookups)")
 
     add(sub, "routes", cmd_routes, "print the client-side allowlist of read routes")
     add(sub, "version", cmd_version, "WAHA server version")
@@ -440,7 +695,7 @@ def build_parser():
     chats = sub.add_parser("chats", help="chats").add_subparsers(dest="sub", metavar="SUBCOMMAND")
     chats.required = True
     sp = add(chats, "list", cmd_chats_list, "list chats")
-    paging(sp, 20)
+    paging_opts(sp, 20)
     sp.add_argument("--sort-by", choices=["conversationTimestamp", "id", "name"], default=None)
     order(sp)
     sp.add_argument("--no-merge", action="store_true", help="don't merge @lid and @c.us chats of one contact")
@@ -449,7 +704,7 @@ def build_parser():
     msgs.required = True
     sp = add(msgs, "list", cmd_messages_list, "messages in one chat, or across all chats with 'all'")
     sp.add_argument("chat_id", help="chat id (e.g. 123@c.us, 123-456@g.us, 123@lid) or 'all'")
-    paging(sp, 20)
+    paging_opts(sp, 20)
     order(sp)
     sp.add_argument("--since", type=_time_arg, default=None, help="timestamp >= (Unix s, ISO date/time, or 90m/36h/7d/2w ago)")
     sp.add_argument("--until", type=_time_arg, default=None, help="timestamp <= (same formats)")
@@ -460,31 +715,35 @@ def build_parser():
     media_opts(sp)
     sp.add_argument("--max-media-errors", type=_limit(1, 20), default=DEFAULT_MAX_MEDIA_ERRORS,
                     help=f"with --download-media: stop after this many consecutive failures (default {DEFAULT_MAX_MEDIA_ERRORS})")
+    sp.add_argument("--save-media", metavar="DIR", default=None,
+                    help="save the listed messages' attachments into DIR (stored files only; "
+                         "add --download-media to fetch missing ones)")
+    sp.add_argument("--force", action="store_true", help="with --save-media: overwrite existing files")
     sp = add(msgs, "get", cmd_messages_get, "one message by id")
     sp.add_argument("message_id", help="serialized id (true_123@c.us_3EB0...) or raw id with --chat")
-    sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids")
+    sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids (checked against the message)")
     media_opts(sp)
 
     contacts = sub.add_parser("contacts", help="contacts").add_subparsers(dest="sub", metavar="SUBCOMMAND")
     contacts.required = True
     sp = add(contacts, "list", cmd_contacts_list, "list contacts")
-    paging(sp, 50)
+    paging_opts(sp, 50)
     sp.add_argument("--sort-by", choices=["id", "name"], default=None)
     order(sp)
     sp = add(contacts, "get", cmd_contacts_get, "one contact (from WAHA's store)")
     sp.add_argument("contact_id", help="contact id (123@c.us, 123@lid) or phone digits")
 
-    groups = sub.add_parser("groups", help="groups").add_subparsers(dest="sub", metavar="SUBCOMMAND")
-    groups.required = True
-    sp = add(groups, "list", cmd_groups_list, "list groups")
-    paging(sp, 20)
+    groups_p = sub.add_parser("groups", help="groups").add_subparsers(dest="sub", metavar="SUBCOMMAND")
+    groups_p.required = True
+    sp = add(groups_p, "list", cmd_groups_list, "list groups")
+    paging_opts(sp, 20)
     sp.add_argument("--sort-by", choices=["id", "subject"], default=None)
     order(sp)
     sp.add_argument("--exclude-participants", action="store_true", help="omit participant lists")
-    add(groups, "count", cmd_groups_count, "number of groups")
-    sp = add(groups, "get", cmd_groups_get, "group info")
+    add(groups_p, "count", cmd_groups_count, "number of groups")
+    sp = add(groups_p, "get", cmd_groups_get, "group info")
     sp.add_argument("group_id", help="group id, e.g. 1203630000@g.us")
-    sp = add(groups, "participants", cmd_groups_participants, "group participants with roles")
+    sp = add(groups_p, "participants", cmd_groups_participants, "group participants with roles")
     sp.add_argument("group_id")
 
     labels = sub.add_parser("labels", help="labels (WhatsApp Business)").add_subparsers(dest="sub", metavar="SUBCOMMAND")
@@ -498,13 +757,13 @@ def build_parser():
     lids = sub.add_parser("lids", help="stored @lid <-> phone number mappings").add_subparsers(dest="sub", metavar="SUBCOMMAND")
     lids.required = True
     sp = add(lids, "list", cmd_lids_list, "list known lid -> phone mappings")
-    paging(sp, 100)
+    paging_opts(sp, 100)
     add(lids, "count", cmd_lids_count, "number of known mappings")
 
     sp = add(sub, "attachment", cmd_attachment,
              "save a message's attachment: stored file first, else one downloadMedia=true fetch")
     sp.add_argument("message_id", help="serialized id or raw id with --chat")
-    sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids")
+    sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids (checked against the message)")
     sp.add_argument("-o", "--output", required=True, help="file path, or an existing directory")
     sp.add_argument("--stored-only", action="store_true", help="never ask WAHA to fetch from WhatsApp")
     sp.add_argument("--force", action="store_true", help="overwrite an existing output file")
@@ -514,13 +773,37 @@ def build_parser():
 
 # ------------------------------------------------------------------- main
 class Context:
-    def __init__(self, client, redactor, stderr):
+    def __init__(self, client, redactor, stderr, page_size=DEFAULT_PAGE_SIZE, now=time.time):
         self.client = client
         self._redactor = redactor
         self._stderr = stderr
+        self.page_size = page_size
+        self.now = now
+        self._directories = {}
 
     def notice(self, payload):
         print(self._redactor.text(json.dumps(self._redactor.data(payload))), file=self._stderr)
+
+    def directory(self, session):
+        """Names and id aliases for `session`, loaded lazily from allowlisted store reads, in memory only."""
+        if session not in self._directories:
+            def listing(segments, query, key=None):
+                return lambda: paging.fetch(self.client, segments, query, all_pages=True,
+                                            page_size=self.page_size, key=key)[0]
+
+            self._directories[session] = Directory(
+                {
+                    "lids": listing(["api", session, "lids"], {"limit": None, "offset": None},
+                                    key=lambda r: r.get("lid") if isinstance(r, dict) else None),
+                    "contacts": listing(["api", "contacts", "all"], {"session": session, "limit": None, "offset": None}),
+                    "groups": listing(["api", session, "groups"], {"limit": None, "offset": None},
+                                      key=lambda g: g.get("JID") if isinstance(g, dict) else None),
+                    "chats": listing(["api", session, "chats"], {"limit": None, "offset": None}),
+                    "me": lambda: self.client.get_json(["api", "sessions", session, "me"]),
+                },
+                soft_errors=(HttpError, paging.PagingError),
+            )
+        return self._directories[session]
 
 
 def _render(data, kind, args):
@@ -533,10 +816,7 @@ def _render(data, kind, args):
     if kind == "contacts":
         return output.human_table(data, ["id", "name", "pushname"])
     if kind == "groups" and isinstance(data, list):
-        rows = [{"id": g.get("JID") or g.get("id"), "name": g.get("Name") or g.get("subject"),
-                 "participants": len(g["Participants"]) if isinstance(g.get("Participants"), list) else None}
-                for g in data if isinstance(g, dict)]
-        return output.human_table(rows, ["id", "name", "participants"])
+        return output.human_groups(data)
     if kind == "participants":
         return output.human_table(data, ["id", "role", "pn"])
     if kind == "lids":
@@ -548,7 +828,7 @@ def _render(data, kind, args):
     return output.human_generic(data)
 
 
-def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=None, sleep=None):
+def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=None, sleep=None, now=None):
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
     parser = build_parser()
@@ -569,7 +849,8 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=No
             args.session = args.session or config.session
             timing = {k: v for k, v in (("clock", clock), ("sleep", sleep)) if v is not None}
             client = ReadOnlyClient(config, redactor, transport=transport, **timing)
-            data, kind = args.func(Context(client, redactor, stderr), args)
+            ctx = Context(client, redactor, stderr, page_size=config.page_size, now=now or time.time)
+            data, kind = args.func(ctx, args)
     except allowlist.GuardError as exc:
         return fail(str(exc), EXIT_GUARD)
     except HttpError as exc:
@@ -580,6 +861,8 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=No
         return fail(str(exc), EXIT_CONFIG)
     except CliError as exc:
         return fail(str(exc), exc.code, **exc.extra)
+    except paging.PagingError as exc:
+        return fail(str(exc), EXIT_HTTP)
     except OSError as exc:
         return fail(f"I/O error: {exc.strerror or type(exc).__name__}", EXIT_IO)
     except Exception as exc:  # no traceback: keep unexpected data out of logs

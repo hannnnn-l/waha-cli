@@ -75,16 +75,62 @@ def chat_id_from_message_id(message_id):
     return None
 
 
+MEDIA_KINDS = ("documentMessage", "imageMessage", "videoMessage", "audioMessage", "ptvMessage", "stickerMessage")
+
+
+def media_content(message, _depth=0):
+    """The engine payload's media content dict (documentMessage, imageMessage, ...), or None.
+
+    Like WAHA's extractMediaContent(): looks through wrappers that nest another
+    message (ephemeralMessage, viewOnceMessageV2, documentWithCaptionMessage, ...).
+    """
+    if _depth == 0:
+        data = message.get("_data") if isinstance(message, dict) else None
+        content = data.get("Message") if isinstance(data, dict) else None
+    else:
+        content = message
+    if not isinstance(content, dict) or _depth > 4:
+        return None
+    for kind in MEDIA_KINDS:
+        if isinstance(content.get(kind), dict):
+            return content[kind]
+    for value in content.values():
+        inner = value.get("message") if isinstance(value, dict) else None
+        found = media_content(inner, _depth + 1) if isinstance(inner, dict) else None
+        if found is not None:
+            return found
+    return None
+
+
 def _raw_media_mimetype(message):
     """The engine-level mimetype, before WAHA's Lottie wrapper rewrites it."""
-    data = (message.get("_data") or {}).get("Message") or {}
-    for kind in ("stickerMessage", "documentMessage", "imageMessage", "videoMessage", "audioMessage", "ptvMessage"):
-        content = data.get(kind)
-        if isinstance(content, dict):
-            mt = content.get("mimetype") or content.get("Mimetype")
-            if isinstance(mt, str):
-                return mt
-    return None
+    content = media_content(message) or {}
+    mt = content.get("mimetype") or content.get("Mimetype")
+    return mt if isinstance(mt, str) else None
+
+
+def media_info(message, session):
+    """What's knowable about a listed message's attachment without downloading it.
+
+    file      derived stored-file reference files/<session>/<Info.ID>.<ext>
+              (where WAHA stores it once downloaded; not a check that it exists)
+    filename  original file name from the engine payload (documents), when present
+    size      fileLength in bytes from the engine payload, when present
+    """
+    if not isinstance(message, dict) or not message.get("hasMedia"):
+        return {}
+    content = media_content(message) or {}
+    candidates = stored_file_candidates(message)
+    info = {"file": f"files/{session}/{candidates[0]}" if candidates else None}
+    filename = content.get("fileName")
+    if isinstance(filename, str) and filename:
+        info["filename"] = filename
+    size = content.get("fileLength")
+    if isinstance(size, str) and size.isdigit():
+        size = int(size)
+    if isinstance(size, int) and not isinstance(size, bool):
+        info["size"] = size
+    return info
 
 
 def stored_file_candidates(message):

@@ -20,6 +20,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:3001"
 DEFAULT_SESSION = "default"
 DEFAULT_MIN_INTERVAL = 0.25  # seconds between any two requests
 MEDIA_MIN_INTERVAL = 2.0  # seconds between requests that may fetch from WhatsApp's CDN
+DEFAULT_PAGE_SIZE = 1000  # items per request when a listing is paged (allowlist maximum)
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
@@ -90,6 +91,19 @@ def _float_env(env, name, default, minimum):
     return max(value, minimum)
 
 
+def _int_env(env, name, default, lo, hi):
+    raw = env.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"{name} must be an integer") from None
+    if not lo <= value <= hi:
+        raise ConfigError(f"{name} must be between {lo} and {hi}")
+    return value
+
+
 @dataclass
 class Config:
     base_url: str
@@ -99,6 +113,7 @@ class Config:
     media_interval: float
     timeout: float
     _key: str = field(repr=False, default="")
+    page_size: int = DEFAULT_PAGE_SIZE
 
     @property
     def api_key(self):
@@ -115,6 +130,7 @@ def load_config(env=None, require_key=True):
       WAHA_CLI_SESSION        session name (default "default")
       WAHA_CLI_MIN_INTERVAL   seconds between requests (default 0.25, min 0.1)
       WAHA_CLI_TIMEOUT        per-request timeout seconds (default 120)
+      WAHA_CLI_PAGE_SIZE      items per request when paging (default and max 1000)
     """
     env = os.environ if env is None else env
     env_file = Path(env.get("WAHA_CLI_ENV_FILE") or DEFAULT_ENV_FILE)
@@ -132,5 +148,6 @@ def load_config(env=None, require_key=True):
         min_interval=_float_env(env, "WAHA_CLI_MIN_INTERVAL", DEFAULT_MIN_INTERVAL, 0.1),
         media_interval=MEDIA_MIN_INTERVAL,
         timeout=_float_env(env, "WAHA_CLI_TIMEOUT", 120.0, 5.0),
+        page_size=_int_env(env, "WAHA_CLI_PAGE_SIZE", DEFAULT_PAGE_SIZE, 1, DEFAULT_PAGE_SIZE),
         _key=key,
     )
