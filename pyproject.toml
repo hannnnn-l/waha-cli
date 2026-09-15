@@ -1,0 +1,16 @@
+[project]
+name = "waha-cli"
+version = "1.1.0"
+description = "Read-only command-line client for a self-hosted WAHA (WhatsApp HTTP API)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "keyring>=25",
+]
+
+[project.scripts]
+waha-cli = "waha_cli.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

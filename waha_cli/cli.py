@@ -1,15 +1,18 @@
 """waha-cli: read-only command-line access to a self-hosted WAHA."""
 
 import argparse
+import getpass
 import json
 import os
 import re
 import sys
 import time
+from types import SimpleNamespace
 
 from . import allowlist, groups, media, output, paging
+from . import config as cfg
 from .client import HttpError, NetworkError, ReadOnlyClient
-from .config import DEFAULT_PAGE_SIZE, ConfigError, load_config
+from .config import DEFAULT_PAGE_SIZE, ConfigError
 from .directory import Directory, is_group, is_lid, normalize_jid
 from .redact import Redactor, local_file_ref
 from .timeparse import TimeParseError, parse_time
@@ -217,9 +220,92 @@ def _media_of(message):
     return message["media"]
 
 
-# --------------------------------------------------------------- commands
-def cmd_routes(ctx, args):
+# ------------------------------------------------- local commands (no key needed up front)
+def cmd_routes(rt, args):
     return allowlist.describe(), None
+
+
+def cmd_server_add(rt, args):
+    if args.name == cfg.ENV_SERVER:
+        raise CliError(f"{cfg.ENV_SERVER!r} is reserved for WAHA_CLI_URL", EXIT_USAGE)
+    conf = cfg.load(rt.env)
+    conf["servers"][args.name] = {"url": cfg.validate_base_url(args.url)}
+    if args.make_default or not conf.get("default"):
+        conf["default"] = args.name
+    cfg.save(rt.env, conf)
+    return {"server": args.name, "url": conf["servers"][args.name]["url"], "default": conf["default"] == args.name}, None
+
+
+def cmd_server_list(rt, args):
+    conf = cfg.load(rt.env)
+    return [{"server": n, "url": s["url"], "default": n == conf.get("default")} for n, s in conf["servers"].items()], None
+
+
+def cmd_server_use(rt, args):
+    conf = cfg.load(rt.env)
+    if args.name not in conf["servers"]:
+        raise CliError(f"unknown server {args.name!r}", EXIT_USAGE)
+    conf["default"] = args.name
+    cfg.save(rt.env, conf)
+    return {"default": args.name}, None
+
+
+def cmd_server_remove(rt, args):
+    conf = cfg.load(rt.env)
+    conf["servers"].pop(args.name, None)
+    if conf.get("default") == args.name:
+        conf["default"] = next(iter(conf["servers"]), None)
+    cfg.save(rt.env, conf)
+    cfg.delete_key(args.name)
+    return {"removed": args.name, "default": conf["default"]}, None
+
+
+def _read_key(rt):
+    """Hidden prompt on a terminal; otherwise the first line of stdin (never a command-line argument)."""
+    if rt.stdin.isatty():
+        return getpass.getpass("WAHA API key: ", stream=rt.stderr)
+    return rt.stdin.readline().strip()
+
+
+def _session_status(rt, name, url, key, args):
+    ctx = rt.connect(url, key)
+    session = _session(args)
+    data = ctx.client.get_json(["api", "sessions", session])
+    return {"server": name, "url": url, "session": session,
+            "status": data.get("status") if isinstance(data, dict) else None}
+
+
+def cmd_auth_login(rt, args):
+    """Verify a key against one server, then keep it in the keyring under that server's name."""
+    name, url = cfg.resolve(args.server, rt.env)
+    if name == cfg.ENV_SERVER:
+        raise CliError("WAHA_CLI_URL is set; `server add` a server to store a key for it", EXIT_USAGE)
+    rt.notice({"login": {"server": name, "url": url}})
+    key = cfg.check_key(_read_key(rt))
+    result = _session_status(rt, name, url, key, args)
+    cfg.set_key(name, key)
+    return result, None
+
+
+def cmd_auth_status(rt, args):
+    """Which server is addressed, whether a key is available for it, and the session status it gets."""
+    name, url = cfg.resolve(args.server, rt.env)
+    key = cfg.get_key(name, rt.env)
+    if not key:
+        rt.exit_code = 1
+        return {"server": name, "url": url, "loggedIn": False}, None
+    result = _session_status(rt, name, url, key, args)
+    return {**result, "loggedIn": True, "keySource": "env" if rt.env.get("WAHA_CLI_KEY") else "keyring"}, None
+
+
+def cmd_auth_logout(rt, args):
+    name, _ = cfg.resolve(args.server, rt.env)
+    if name != cfg.ENV_SERVER:
+        cfg.delete_key(name)
+    return {"server": name, "loggedIn": False}, None
+
+
+# --------------------------------------------------------------- commands
 
 
 def cmd_version(ctx, args):
@@ -440,6 +526,8 @@ def build_parser():
         prog="waha-cli",
         description="Read-only access to a self-hosted WAHA (WhatsApp HTTP API). JSON output by default.",
     )
+    p.add_argument("--server", default=None,
+                   help="server name from `server list` (default: $WAHA_CLI_URL, else the default server)")
     p.add_argument("--session", default=None, help="WAHA session (default: $WAHA_CLI_SESSION or 'default')")
     p.add_argument("-H", "--human", action="store_true", help="human-readable output instead of JSON")
     p.add_argument("--raw", action="store_true",
@@ -468,7 +556,29 @@ def build_parser():
         sp.add_argument("--no-names", action="store_true",
                         help="don't add chatName/chatPhone/fromName/fromPhone (saves the directory lookups)")
 
-    add(sub, "routes", cmd_routes, "print the client-side allowlist of read routes")
+    add(sub, "routes", cmd_routes, "print the client-side allowlist of read routes").set_defaults(local=True)
+
+    servers_p = sub.add_parser("server", help="the WAHA servers this machine can reach")
+    servers_p.set_defaults(local=True)
+    servers = servers_p.add_subparsers(dest="sub", metavar="SUBCOMMAND")
+    servers.required = True
+    sp = add(servers, "add", cmd_server_add, "add or update a server")
+    sp.add_argument("name")
+    sp.add_argument("url", help="loopback origin, e.g. http://127.0.0.1:3001")
+    sp.add_argument("--default", dest="make_default", action="store_true", help="make it the default server")
+    add(servers, "list", cmd_server_list, "configured servers")
+    add(servers, "use", cmd_server_use, "set the default server").add_argument("name")
+    add(servers, "remove", cmd_server_remove, "remove a server and its stored key").add_argument("name")
+
+    auth_p = sub.add_parser("auth", help="store and check the API key for a server")
+    auth_p.set_defaults(local=True)
+    auth = auth_p.add_subparsers(dest="sub", metavar="SUBCOMMAND")
+    auth.required = True
+    add(auth, "login", cmd_auth_login,
+        "read a key (hidden prompt, or first line of stdin), verify it, store it in the keyring")
+    add(auth, "status", cmd_auth_status, "whether a key is available, and the session status it gets")
+    add(auth, "logout", cmd_auth_logout, "delete the stored key")
+
     add(sub, "version", cmd_version, "WAHA server version")
     add(sub, "server-status", cmd_server_status, "WAHA server uptime/worker")
 
@@ -610,11 +720,13 @@ def _render(data, kind, args):
     return output.human_generic(data)
 
 
-def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=None, sleep=None, now=None):
+def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=None, clock=None, sleep=None, now=None):
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
+    env = os.environ if env is None else env
     parser = build_parser()
     args = parser.parse_args(argv)
+    args.session = args.session or env.get("WAHA_CLI_SESSION") or cfg.DEFAULT_SESSION
     redactor = Redactor()
 
     def fail(message, code, **extra):
@@ -622,17 +734,26 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=No
         print(json.dumps(payload, ensure_ascii=False), file=stderr)
         return code
 
+    def connect(url, key):
+        nonlocal redactor
+        config = cfg.build_config(url, key, env)
+        redactor = Redactor(secrets=[config.api_key])
+        timing = {k: v for k, v in (("clock", clock), ("sleep", sleep)) if v is not None}
+        client = ReadOnlyClient(config, redactor, transport=transport, **timing)
+        return Context(client, redactor, stderr, page_size=config.page_size, now=now or time.time)
+
+    rt = SimpleNamespace(env=env, stdin=stdin or sys.stdin, stderr=stderr, connect=connect, exit_code=0,
+                         notice=lambda payload: print(json.dumps(payload), file=stderr))
     try:
-        if args.func is cmd_routes:
-            data, kind = cmd_routes(None, args)
+        if getattr(args, "local", False):
+            data, kind = args.func(rt, args)
         else:
-            config = load_config(env)
-            redactor = Redactor(secrets=[config.api_key])
-            args.session = args.session or config.session
-            timing = {k: v for k, v in (("clock", clock), ("sleep", sleep)) if v is not None}
-            client = ReadOnlyClient(config, redactor, transport=transport, **timing)
-            ctx = Context(client, redactor, stderr, page_size=config.page_size, now=now or time.time)
-            data, kind = args.func(ctx, args)
+            name, url = cfg.resolve(args.server, env)
+            key = cfg.get_key(name, env)
+            if not key:
+                raise ConfigError("WAHA_CLI_URL is set but WAHA_CLI_KEY is not" if name == cfg.ENV_SERVER
+                                  else f"no API key stored for server {name!r}; run `waha-cli auth login`")
+            data, kind = args.func(connect(url, key), args)
     except allowlist.GuardError as exc:
         return fail(str(exc), EXIT_GUARD)
     except HttpError as exc:
@@ -650,4 +771,4 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, clock=No
     except Exception as exc:  # no traceback: keep unexpected data out of logs
         return fail(f"internal error: {type(exc).__name__}: {exc}", 1)
     print(redactor.text(_render(redactor.data(data), kind, args)), file=stdout)
-    return 0
+    return rt.exit_code

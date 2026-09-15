@@ -1,8 +1,0 @@
-#!/bin/sh
-# Runs the CLI with the project's own venv interpreter, from any directory.
-here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd) || exit 1
-if [ ! -x "$here/.venv/bin/python" ]; then
-  echo '{"error": {"message": "venv missing: run `uv venv --python 3.10` in '"$here"'", "exitCode": 6}}' >&2
-  exit 6
-fi
-PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$here/.venv/bin/python" -m waha_cli "$@"

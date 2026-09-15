@@ -1,22 +1,23 @@
-"""Runtime configuration.
+"""Servers, keys and tuning settings.
 
-The only credential this tool uses is WAHA's read-only app key. It comes from
-the WAHA_MCP_READONLY_KEY environment variable if set, otherwise from the one
-WAHA_MCP_READONLY_KEY= line of WAHA's .env file. Every other line of that file
-is skipped without its value being parsed or kept. The admin WAHA_API_KEY is
-never consulted, and neither is WAHA_BASE_URL (capability prefixes are
-detected structurally, see redact.py).
+Modelled on the erp CLI. A config file lists named WAHA servers (name -> URL, plus the
+default); it holds no secrets. Each server's API key lives in the OS keyring through the
+`keyring` library, under service "waha-cli" with the server name as the account.
+Environment overrides for scripts: WAHA_CLI_URL (+ WAHA_CLI_KEY) defines an ad-hoc server
+used when --server is not given; WAHA_CLI_KEY alone overrides the keyring for the resolved
+server; WAHA_CLI_CONFIG_DIR relocates the config directory.
 """
 
-import os
-import re
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
-KEY_NAME = "WAHA_MCP_READONLY_KEY"
-DEFAULT_ENV_FILE = Path.home() / "Code" / "waha" / ".env"
-DEFAULT_BASE_URL = "http://127.0.0.1:3001"
+import keyring
+import keyring.errors
+
+SERVICE = "waha-cli"
+ENV_SERVER = "env"
 DEFAULT_SESSION = "default"
 DEFAULT_MIN_INTERVAL = 0.25  # seconds between any two requests
 # Per-request socket timeout. A message page returns only after WAHA has fetched every missing
@@ -26,37 +27,9 @@ DEFAULT_PAGE_SIZE = 1000  # items per request when a listing is paged (allowlist
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
-_KEY_LINE = re.compile(r"^\s*(?:export\s+)?" + KEY_NAME + r"\s*=(.*)$")
-
 
 class ConfigError(Exception):
     pass
-
-
-def _unquote(raw):
-    value = raw.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-        return value[1:-1]
-    # Unquoted values may carry an inline " # comment".
-    return re.split(r"\s+#", value, maxsplit=1)[0].strip()
-
-
-def read_key_from_env_file(path):
-    """Return the WAHA_MCP_READONLY_KEY value from `path`, or None.
-
-    Lines are matched on the variable name before anything else is looked at;
-    non-matching lines are dropped immediately.
-    """
-    found = None
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            for line in fh:
-                match = _KEY_LINE.match(line.rstrip("\r\n"))
-                if match:
-                    found = _unquote(match.group(1))  # last assignment wins, as in dotenv
-    except OSError as exc:
-        raise ConfigError(f"cannot read env file {path}: {exc.strerror or type(exc).__name__}") from None
-    return found or None
 
 
 def validate_base_url(raw):
@@ -82,6 +55,83 @@ def validate_base_url(raw):
     return f"http://{netloc}"
 
 
+# ------------------------------------------------------------------ config file
+def config_dir(env):
+    return Path(env.get("WAHA_CLI_CONFIG_DIR") or "~/.config/waha-cli").expanduser()
+
+
+def load(env):
+    path = config_dir(env) / "config.json"
+    if not path.exists():
+        return {"default": None, "servers": {}}
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"cannot read {path}: {type(exc).__name__}") from None
+
+
+def save(env, config):
+    directory = config_dir(env)
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o700)
+    path = directory / "config.json"
+    path.write_text(json.dumps(config, indent=2) + "\n")
+    path.chmod(0o600)
+
+
+def resolve(server, env):
+    """Return (server name, url): the named server, else WAHA_CLI_URL, else the configured default."""
+    if not server and env.get("WAHA_CLI_URL"):
+        return ENV_SERVER, validate_base_url(env["WAHA_CLI_URL"])
+    config = load(env)
+    name = server or config.get("default")
+    if not name:
+        raise ConfigError("no server configured; run `waha-cli server add <name> <url>`")
+    entry = config["servers"].get(name)
+    if not entry:
+        raise ConfigError(f"unknown server {name!r}; run `waha-cli server list`")
+    return name, validate_base_url(entry["url"])
+
+
+# ------------------------------------------------------------------ keyring
+def _keyring_call(func, *args):
+    try:
+        return func(*args)
+    except keyring.errors.PasswordDeleteError:
+        raise
+    except (keyring.errors.KeyringError, ImportError) as exc:
+        # ImportError: keyringrc.cfg names a backend (e.g. keyrings.alt) that isn't installed with this tool.
+        raise ConfigError(f"keyring unavailable ({type(exc).__name__}: {exc}); see README 'Keys'") from None
+
+
+def get_key(server, env):
+    if key := env.get("WAHA_CLI_KEY"):
+        return key
+    if server == ENV_SERVER:
+        return None
+    return _keyring_call(keyring.get_password, SERVICE, server)
+
+
+def set_key(server, key):
+    _keyring_call(keyring.set_password, SERVICE, server, key)
+
+
+def delete_key(server):
+    try:
+        _keyring_call(keyring.delete_password, SERVICE, server)
+    except keyring.errors.PasswordDeleteError:
+        pass
+
+
+def check_key(key):
+    if not key:
+        raise ConfigError("empty API key")
+    if any(c in key for c in "\r\n\0"):
+        raise ConfigError("API key contains control characters")
+    return key
+
+
+# ------------------------------------------------------------------ runtime settings
 def _float_env(env, name, default, minimum):
     raw = env.get(name)
     if raw is None or raw == "":
@@ -110,7 +160,6 @@ def _int_env(env, name, default, lo, hi):
 class Config:
     base_url: str
     session: str
-    env_file: Path
     min_interval: float
     timeout: float
     _key: str = field(repr=False, default="")
@@ -121,33 +170,20 @@ class Config:
         return self._key
 
 
-def load_config(env=None, require_key=True):
-    """Build the runtime config.
+def build_config(url, key, env):
+    """Runtime config for one server and key.
 
-    Environment overrides:
-      WAHA_MCP_READONLY_KEY   read-only key (skips the .env file)
-      WAHA_CLI_ENV_FILE       path of WAHA's .env (default ~/Code/waha/.env)
-      WAHA_CLI_BASE_URL       loopback origin (default http://127.0.0.1:3001)
+    Tuning overrides:
       WAHA_CLI_SESSION        session name (default "default")
       WAHA_CLI_MIN_INTERVAL   seconds between requests (default 0.25, min 0.1)
       WAHA_CLI_TIMEOUT        per-request timeout seconds (default 600)
       WAHA_CLI_PAGE_SIZE      items per request when paging (default and max 1000)
     """
-    env = os.environ if env is None else env
-    env_file = Path(env.get("WAHA_CLI_ENV_FILE") or DEFAULT_ENV_FILE)
-    key = env.get(KEY_NAME) or ""
-    if not key and require_key:
-        key = read_key_from_env_file(env_file) or ""
-        if not key:
-            raise ConfigError(f"{KEY_NAME} not set in the environment or in {env_file}")
-    if key and any(c in key for c in "\r\n\0"):
-        raise ConfigError(f"{KEY_NAME} contains control characters")
     return Config(
-        base_url=validate_base_url(env.get("WAHA_CLI_BASE_URL") or DEFAULT_BASE_URL),
+        base_url=url,
         session=env.get("WAHA_CLI_SESSION") or DEFAULT_SESSION,
-        env_file=env_file,
         min_interval=_float_env(env, "WAHA_CLI_MIN_INTERVAL", DEFAULT_MIN_INTERVAL, 0.1),
         timeout=_float_env(env, "WAHA_CLI_TIMEOUT", DEFAULT_TIMEOUT, 5.0),
         page_size=_int_env(env, "WAHA_CLI_PAGE_SIZE", DEFAULT_PAGE_SIZE, 1, DEFAULT_PAGE_SIZE),
-        _key=key,
+        _key=check_key(key),
     )

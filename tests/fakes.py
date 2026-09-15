@@ -63,14 +63,15 @@ class FakeClock:
 FAKE_NOW = 1_757_900_000
 
 
-def run_cli(argv, handler=None, env_extra=None, transport=None):
+def run_cli(argv, handler=None, env_extra=None, transport=None, stdin=""):
     transport = transport or FakeTransport(handler)
     clock = FakeClock()
-    env = {"WAHA_MCP_READONLY_KEY": TEST_KEY, "WAHA_CLI_ENV_FILE": "/nonexistent/.env"}
+    env = {"WAHA_CLI_URL": "http://127.0.0.1:3001", "WAHA_CLI_KEY": TEST_KEY,
+           "WAHA_CLI_CONFIG_DIR": "/nonexistent/waha-cli-config"}
     env.update(env_extra or {})
     out, err = io.StringIO(), io.StringIO()
-    code = cli.main(argv, env=env, transport=transport, stdout=out, stderr=err, clock=clock.clock, sleep=clock.sleep,
-                    now=lambda: FAKE_NOW)
+    code = cli.main(argv, env=env, transport=transport, stdout=out, stderr=err, stdin=io.StringIO(stdin),
+                    clock=clock.clock, sleep=clock.sleep, now=lambda: FAKE_NOW)
     return code, out.getvalue(), err.getvalue(), transport, clock
 
 

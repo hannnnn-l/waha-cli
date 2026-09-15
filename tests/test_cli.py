@@ -115,7 +115,7 @@ class KeyAndRedactionEndToEnd(unittest.TestCase):
         self.assertIn("hooks.example.test", out)
 
     def test_routes_command_needs_no_key_or_network(self):
-        code, out, err, transport, _ = run_cli(["routes"], env_extra={"WAHA_MCP_READONLY_KEY": ""})
+        code, out, err, transport, _ = run_cli(["routes"], env_extra={"WAHA_CLI_KEY": "", "WAHA_CLI_URL": ""})
         self.assertEqual(code, 0, err)
         self.assertEqual(transport.calls, [])
         self.assertTrue(all(r["method"] == "GET" for r in json.loads(out)))
