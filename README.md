@@ -180,7 +180,7 @@ uv run python -m unittest discover -s tests -t .              # offline, no netw
 WAHA_CLI_LIVE=1 uv run python -m unittest tests.test_live      # live smoke test: small reads only
 ```
 
-The live test uses the default server and its stored key (add `--with keyrings.alt` after `uv run` if your keyringrc selects it). The offline suite runs against a synthetic GOWS-shaped store (`tests/fakes.py`: made-up ids, names and numbers) and an in-memory keyring. It covers:
+GitHub Actions (`.github/workflows/tests.yml`) runs the offline suite and a package build on Python 3.10–3.13 for every push and pull request. The live test uses the default server and its stored key (add `--with keyrings.alt` after `uv run` if your keyringrc selects it). The offline suite runs against a synthetic GOWS-shaped store (`tests/fakes.py`: made-up ids, names and numbers) and an in-memory keyring. It covers:
 - server config, key resolution order, `auth login` storing a key only after WAHA accepts it, and keyring failures as exit 6;
 - refusal of other origins and `.`/`..` path components (also percent-encoded or behind a backslash), before any transport call;
 - no `downloadMedia` parameter on any message request (listings, paging, `messages get`, `--save-media`, `attachment`);
@@ -210,3 +210,7 @@ These WAHA endpoints are GETs, and a read-scoped key may allow them, but they ac
 - `/api/sessions/{session}/capping`, `/timelock`: live fetches (cached values are in `me`).
 - Group join-info, invite codes and join requests; `/api/{session}/channels/*` (newsletter lookups hit WhatsApp).
 - `/api/keys`, `/api/apps*`, `/api/server/environment`, `/api/server/debug/*`, `/api/server/stop`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

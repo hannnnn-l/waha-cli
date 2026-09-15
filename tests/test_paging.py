@@ -1,4 +1,4 @@
-"""Fix 3: more than one page without offset math; pinned upper bound; de-duplication."""
+"""More than one page without offset math; pinned upper bound; de-duplication."""
 
 import json
 import unittest

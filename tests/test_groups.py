@@ -1,4 +1,4 @@
-"""Fix 4: camelCase group output; --raw stays untouched."""
+"""camelCase group output; --raw stays untouched."""
 
 import json
 import unittest

@@ -1,4 +1,4 @@
-"""Fix 2: unknown chats exit non-zero; real chats with nothing in the window return []."""
+"""Unknown chats exit non-zero; real chats with nothing in the window return []."""
 
 import json
 import os

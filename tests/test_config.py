@@ -101,10 +101,10 @@ class ServerTests(KeyringTestCase):
             self.assertNotIn(TEST_KEY, fh.read())
 
     def test_add_validates_url_and_reserved_name(self):
-        code, _, err, _, _ = self.cli("server", "add", "lan", "http://192.168.0.86:3001/api")
+        code, _, err, _, _ = self.cli("server", "add", "lan", "http://10.0.0.5:3001/api")
         self.assertEqual(code, 6, err)
-        added, _, _ = self.ok("server", "add", "lan", "http://192.168.0.86:3001")
-        self.assertEqual(added["url"], "http://192.168.0.86:3001")
+        added, _, _ = self.ok("server", "add", "lan", "http://10.0.0.5:3001")
+        self.assertEqual(added["url"], "http://10.0.0.5:3001")
         code, _, err, _, _ = self.cli("server", "add", "env", "http://127.0.0.1:3001")
         self.assertEqual(code, 2, err)
 
@@ -216,7 +216,7 @@ class BaseUrlTests(unittest.TestCase):
             ("http://127.0.0.1:3001", "http://127.0.0.1:3001"),
             ("http://localhost:3001/", "http://localhost:3001"),
             ("http://[::1]:3001", "http://[::1]:3001"),
-            ("http://192.168.0.86:3001", "http://192.168.0.86:3001"),
+            ("http://10.0.0.5:3001", "http://10.0.0.5:3001"),
             ("HTTPS://WAHA.Example.test", "https://waha.example.test"),
             ("https://waha.example.test:8443/", "https://waha.example.test:8443"),
         ):
