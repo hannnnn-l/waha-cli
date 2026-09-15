@@ -1,43 +1,38 @@
 # waha-cli: read-only WAHA CLI
 
-A read-only command-line client for the self-hosted WAHA (WhatsApp HTTP API, GOWS engine, 2026.8.2) at `~/Code/waha`. It reads messages, chats, contacts, groups, labels, session info and attachments. It can't send, mark anything as read, react, control sessions, change settings or delete. Python 3.10+, one dependency (`keyring`).
+A read-only command-line client for a self-hosted [WAHA](https://waha.devlike.pro/) (WhatsApp HTTP API). It reads messages, chats, contacts, groups, labels, session info and attachments. It can't send, mark anything as read, react, control sessions, change settings or delete. Python 3.10+, one dependency (`keyring`). Developed against WAHA 2026.8.2 with the GOWS engine; other engines are untested.
 
 ## Guarantees
 
-- **Key in the keyring.** Server URLs live in `~/.config/waha-cli/config.json` (no secrets); the API key lives in the keyring (on this host a 0600 file, see [Keys](#keys)). Use WAHA's scoped read-only app key (`WAHA_MCP_READONLY_KEY` in `~/Code/waha/.env`), never the admin `WAHA_API_KEY`. The key is sent only as the `X-Api-Key` header and scrubbed from all output.
+- **Key in the keyring.** Server URLs live in `~/.config/waha-cli/config.json` (no secrets); the API key lives in the OS keyring (see [Keys](#keys)). If your WAHA can issue a key scoped to read actions, use that rather than the admin key. The key is sent only as the `X-Api-Key` header and scrubbed from all output.
 - **Client-side allowlist** (`waha_cli/allowlist.py`, printed by `waha-cli routes`). Only `GET` requests to the configured server's origin get through, and only on the listed routes with validated path and query parameters. Everything else is refused before a socket opens. There's no proxy, and redirects are never followed. Excluded on purpose: pairing/QR, screenshot, session control, presence, profile pictures, live WhatsApp lookups (`/lids/{lid}`, `/lids/pn/{pn}`, `check-exists`, `about`), capping/timelock fetches, keys/apps/environment/debug, and the legacy `GET /api/sendText`.
-- **Capability prefix redaction.** WAHA builds `media.url` as `WAHA_BASE_URL/api/files/...`, and in production that base URL is a secret. Before anything is printed, the CLI cuts everything up to and including `/api/files/`, so the URL becomes `files/<session>/<file>`. The prefix is detected from the URL itself, not read from `.env`. Session config secrets (proxy passwords, webhook URLs/HMAC keys/headers) and `mediaKey` are redacted too.
-- **`downloadMedia=true` on every message request**, and the allowlist accepts nothing else on the message routes. See [Attachments](#attachments).
-- **Pacing.** Requests run one at a time, at least 0.25 s apart, paged listings included.
+- **Secrets redacted.** Besides the key: `user:password@` in URLs, session config secrets (proxy passwords, webhook URLs/HMAC keys/headers) and `mediaKey`.
 - **Nothing cached on disk.** Name and id lookups are loaded once per invocation from allowlisted store reads and kept in memory only.
 
 ## Install
 
 ```bash
-uv tool install ~/Code/waha-cli --with keyrings.alt    # puts `waha-cli` in ~/.local/bin
-uv tool install --reinstall ~/Code/waha-cli --with keyrings.alt    # after changing the code
-waha-cli server add local http://127.0.0.1:3001         # first server becomes the default
-waha-cli auth login                                     # prompts for the key (hidden), verifies it, stores it
+uv tool install /path/to/waha-cli                   # or: pipx install /path/to/waha-cli
+waha-cli server add local http://127.0.0.1:3000     # the first server becomes the default
+waha-cli auth login                                 # prompts for the key (hidden), verifies it, stores it
 ```
 
-`--with keyrings.alt` is only needed on hosts using the file keyring (see [Keys](#keys)).
+On a machine without a usable desktop keyring, install with `--with keyrings.alt` (see [Headless hosts](#keys)).
 
 ## Keys
 
-Modelled on the erp CLI:
-
-- **Servers.** `server add NAME URL [--default]`, `server list`, `server use NAME`, `server remove NAME` (also deletes its key). The config is `~/.config/waha-cli/config.json` (directory 0700, file 0600) and holds only names, URLs and the default. URLs are bare `http://` or `https://` origins on any host, without a path (e.g. `http://192.168.0.86:3001`, `https://waha.example.com`). HTTPS certificates are verified. Over plain `http://` to another machine, the key crosses the network unencrypted.
+- **Servers.** `server add NAME URL [--default]`, `server list`, `server use NAME`, `server remove NAME` (also deletes its key). The config is `~/.config/waha-cli/config.json` (directory 0700, file 0600) and holds only names, URLs and the default. URLs are bare `http://` or `https://` origins on any host, without a path (e.g. `http://10.0.0.5:3000`, `https://waha.example.com`). HTTPS certificates are verified. Over plain `http://` to another machine, the key crosses the network unencrypted.
 - **Keys.** `auth login` reads the key from a hidden prompt, or from the first line of stdin when stdin isn't a terminal (there is no command-line flag, so the key never lands in shell history or `ps`). It calls `GET /api/sessions/<session>` with it and stores it only if WAHA accepts it, in the keyring under service `waha-cli` with the server name as the account. `auth status` says whether a key is available and which session status it gets (exit 1 when there is none); `auth logout` deletes it.
 - **Environment overrides, for scripts.** `WAHA_CLI_URL` + `WAHA_CLI_KEY` define an ad-hoc server used when `--server` isn't given; `WAHA_CLI_KEY` alone overrides the keyring for the resolved server; `WAHA_CLI_CONFIG_DIR` moves the config directory.
-- **Headless hosts.** On this server the default keyring backend is gnome-keyring, whose `login` collection stays locked (nobody logs into the desktop, and SSH is key-only, so PAM never unlocks it). The CLI therefore uses the plain file backend from `keyrings.alt`, selected in `~/.config/python_keyring/keyringrc.cfg`:
+- **Headless hosts.** Servers, SSH-only machines and containers often have no keyring the `keyring` library can use: no backend at all, or a gnome-keyring collection that stays locked because nobody logs into a desktop session to unlock it. Commands then exit 6 with `keyring unavailable`. Either use the environment overrides above, or install the file backend with `--with keyrings.alt` and select it in `~/.config/python_keyring/keyringrc.cfg`:
 
   ```ini
   [backend]
   default-keyring=keyrings.alt.file.PlaintextKeyring
   ```
 
-  The key is then stored base64-encoded, **not encrypted**, in `~/.local/share/python_keyring/keyring_pass.cfg` (mode 0600): the same exposure as WAHA's own `.env`, and it works unattended after a reboot. That config applies to every Python tool using `keyring` for this user; each needs `keyrings.alt` installed alongside (`--with keyrings.alt`), or it fails with `ModuleNotFoundError` (exit 6 here).
-- **Rotation.** After rotating WAHA's read-only key, run `waha-cli auth login` again with the new one.
+  The key is then stored base64-encoded, **not encrypted**, in `~/.local/share/python_keyring/keyring_pass.cfg` (mode 0600). That is the same exposure as a key in an env file, and it keeps working unattended after a reboot. The setting applies to every Python tool using `keyring` for that user; each needs `keyrings.alt` installed alongside, or it fails with `ModuleNotFoundError` (exit 6 here).
+- **Rotation.** After rotating the key in WAHA, run `waha-cli auth login` again with the new one.
 
 ## Run
 
@@ -46,9 +41,9 @@ waha-cli <command> [options]
 uv run waha-cli <command> [options]      # from the project dir, without installing
 ```
 
-Global options (before the command): `--server NAME` (default: `$WAHA_CLI_URL`, else the default server), `--session NAME` (default `default`), `-H/--human` for human-readable output instead of JSON, and `--raw` for WAHA's payload as returned (still redacted). `--raw` keeps `_data` in messages, adds no names or attachment info, and leaves group fields in GOWS's PascalCase.
+Global options (before the command): `--version` (this CLI's version), `--server NAME` (default: `$WAHA_CLI_URL`, else the default server), `--session NAME` (default `default`), `-H/--human` for human-readable output instead of JSON, and `--raw` for WAHA's payload as returned (still redacted). `--raw` keeps `_data` in messages, adds no names or attachment info, and leaves group fields in GOWS's PascalCase.
 
-Environment variables: `WAHA_CLI_URL`, `WAHA_CLI_KEY`, `WAHA_CLI_CONFIG_DIR` (see [Keys](#keys)), `WAHA_CLI_SESSION`, `WAHA_CLI_MIN_INTERVAL`, `WAHA_CLI_TIMEOUT` (seconds per request, default 600), `WAHA_CLI_PAGE_SIZE` (items per request when paging, 1–1000, default 1000; mainly for testing).
+Environment variables: `WAHA_CLI_URL`, `WAHA_CLI_KEY`, `WAHA_CLI_CONFIG_DIR` (see [Keys](#keys)), `WAHA_CLI_SESSION`, `WAHA_CLI_TIMEOUT` (seconds per request, default 600), `WAHA_CLI_PAGE_SIZE` (items per request when paging, 1–1000, default 1000; mainly for testing).
 
 ## Commands
 
@@ -56,7 +51,7 @@ Environment variables: `WAHA_CLI_URL`, `WAHA_CLI_KEY`, `WAHA_CLI_CONFIG_DIR` (se
 |---|---|
 | `routes` | the allowlist (no key, no network) |
 | `server add\|list\|use\|remove` / `auth login\|status\|logout` | local config and keyring (see [Keys](#keys)); `auth login`/`status` read the session status |
-| `version` / `server-status` | server version / uptime |
+| `version` / `status` | WAHA server version / uptime |
 | `sessions list [--all]` | sessions visible to the key |
 | `sessions get [NAME]` | status, config (redacted), engine info |
 | `me` | paired account, including cached capping and timelock state |
@@ -109,7 +104,7 @@ With `-H`, message lines show `[chat name]  sender` instead of raw ids:
 ```text
 2026-09-14 09:15  [Alice Example]  Alice Example  see you at 10
     id=false_90000000000002@lid_AAA0000000000001
-2026-09-14 09:16  [Test Group]  me  [application/pdf "report.pdf" 2.0 KB files/default/AAA0000000000006.pdf]
+2026-09-14 09:16  [Test Group]  me  [application/pdf "report.pdf" 2.0 KB http://localhost:3000/api/files/default/AAA0000000000006.pdf]
     id=true_120363000000000001@g.us_AAA0000000000006_90000000000001@lid
 ```
 
@@ -158,20 +153,20 @@ waha-cli contacts list --all-pages
 
 ## Attachments
 
-Every message request sends `downloadMedia=true`, which is also WAHA's default here (`WHATSAPP_DOWNLOAD_MEDIA=true`). WAHA serves attachments it has stored, and fetches and stores missing ones from WhatsApp's CDN (up to 5 retries each). Recent media is normally already stored, so a 14-day listing takes seconds. A page of older messages can take minutes, because WAHA answers only after every missing file on that page is fetched. That's why `WAHA_CLI_TIMEOUT` defaults to 600 s.
+Message requests don't send `downloadMedia`, so WAHA's `WHATSAPP_DOWNLOAD_MEDIA` setting decides. With its default (`true`), WAHA serves attachments it has stored, and fetches and stores missing ones from WhatsApp's CDN (up to 5 retries each). Recent media is normally already stored, so a 14-day listing takes seconds. A page of older messages can take minutes, because WAHA answers only after every missing file on that page is fetched. That's why `WAHA_CLI_TIMEOUT` defaults to 600 s.
 
 **In message output** (unless `--raw`), each media message's `media` has:
 
 | Field | Value |
 |---|---|
-| `url` | the stored file as `files/<session>/<file>` (capability prefix removed), or `null` with an `error` |
+| `url` | the stored file's URL as WAHA returns it (`<WAHA_BASE_URL>/api/files/<session>/<file>`), or `null` with an `error` |
 | `mimetype` | from WAHA |
 | `filename` | the original file name (documents), when present |
 | `size` | `fileLength` in bytes from the engine payload, when present |
 | `error` | `{"message", "code"?}` when WAHA couldn't get the file (e.g. old media where the CDN returns 403), or when saving failed |
 | `saved` | the local path, with `--save-media` or `attachment` |
 
-**Saving.** `messages list ... --save-media DIR` saves every listed attachment into DIR, creating it if needed. `attachment MESSAGE_ID -o PATH|DIR` saves one; missing parent directories are created, and a trailing `/` marks a directory. Both fetch the path from `media.url` (`GET /api/files/<session>/<file>` on the configured server, whatever host `media.url` names, with the read-only key) and replace any file with the same name. A message whose file can't be fetched or saved gets `media.error`, and the listing carries on. A `{"saveMedia": {"saved", "errors"}}` summary goes to stderr. `attachment` prints `{"id", "chatId", "media"}`, or exits 7 with the same fields when the file couldn't be saved.
+**Saving.** `messages list ... --save-media DIR` saves every listed attachment into DIR, creating it if needed. `attachment MESSAGE_ID -o PATH|DIR` saves one; missing parent directories are created, and a trailing `/` marks a directory. Both fetch the path from `media.url` (`GET /api/files/<session>/<file>` on the configured server, whatever host `media.url` names, with the stored key) and replace any file with the same name. A message whose file can't be fetched or saved gets `media.error`, and the listing carries on. A `{"saveMedia": {"saved", "errors"}}` summary goes to stderr. `attachment` prints `{"id", "chatId", "media"}`, or exits 7 with the same fields when the file couldn't be saved.
 
 ```bash
 mkdir -p /tmp/wa-files
@@ -182,16 +177,16 @@ waha-cli attachment false_120363000000000001@g.us_AAA0000000000006_9000000000000
 ## Tests
 
 ```bash
-uv run python -m unittest discover -s tests -t .                                  # offline, no network
-WAHA_CLI_LIVE=1 uv run --with keyrings.alt python -m unittest tests.test_live      # live smoke test: small reads only
+uv run python -m unittest discover -s tests -t .              # offline, no network
+WAHA_CLI_LIVE=1 uv run python -m unittest tests.test_live      # live smoke test: small reads only
 ```
 
-The live test uses the default server and its stored key. The offline suite runs against a synthetic GOWS-shaped store (`tests/fakes.py`: made-up ids, names and numbers) and an in-memory keyring. It covers:
+The live test uses the default server and its stored key (add `--with keyrings.alt` after `uv run` if your keyringrc selects it). The offline suite runs against a synthetic GOWS-shaped store (`tests/fakes.py`: made-up ids, names and numbers) and an in-memory keyring. It covers:
 - server config, key resolution order, `auth login` storing a key only after WAHA accepts it, and keyring failures as exit 6;
 - refusal of non-allowlisted paths, other origins, non-GET methods and bad query params, before any transport call;
-- `downloadMedia=true` on every message request (listings, paging, `messages get`, `--save-media`, `attachment`);
-- media fields, `--save-media` and `attachment` saving via the `media.url` path, with per-message errors that don't abort the listing;
-- redaction of capability prefixes, secrets and the key;
+- no `downloadMedia` parameter on any message request (listings, paging, `messages get`, `--save-media`, `attachment`);
+- media fields, `--save-media` and `attachment` saving via the `media.url` path on the configured server, with per-message errors that don't abort the listing;
+- redaction of secrets and the key;
 - name/phone enrichment, unknown chats, paging (pinned bound, de-duplication, equality with a single request) and group field mapping.
 
 When `/tmp/waha-openapi.json` exists, a consistency test also checks the allowlist against it.

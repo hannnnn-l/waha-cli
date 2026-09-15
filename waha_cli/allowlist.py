@@ -11,9 +11,9 @@ All of them are `Action.Read`/`Action.List`/server `Retrieve` in WAHA's CASL
 policies and read from WAHA's own store, with these WAHA-internal notes:
   * chats / groups reads go through GOWS's group cache, which refreshes the
     joined-groups list from WhatsApp at most once per 24 h when stale.
-  * message reads always carry downloadMedia=true (WAHA's own default here):
-    WAHA serves stored attachments and fetches missing ones from WhatsApp's
-    CDN. Han allows this.
+  * message reads don't pass downloadMedia, so WAHA's WHATSAPP_DOWNLOAD_MEDIA
+    setting (default true) applies: WAHA serves stored attachments and fetches
+    missing ones from WhatsApp's CDN.
 
 Deliberately NOT allowlisted:
   /api/{s}/auth/*, /api/screenshot           pairing, QR, passkey, screenshot
@@ -82,7 +82,8 @@ def is_chat_id(v):
 
 
 def is_message_id(v):
-    return bool(_SERIALIZED_ID_RE.match(v) or _RAW_ID_RE.match(v))
+    # "read" would turn chats.message into .../messages/read (WAHA's mark-as-read action).
+    return bool(_SERIALIZED_ID_RE.match(v) or _RAW_ID_RE.match(v)) and v != "read"
 
 
 SEGMENT: Dict[str, Callable[[str], bool]] = {
@@ -134,7 +135,6 @@ ROUTES: Tuple[Route, ...] = (
         ("api", ":session", "chats"),
         {**PAGE, "sortBy": q_one_of("conversationTimestamp", "id", "name"), "sortOrder": Q_ORDER, "merge": Q_BOOL},
     ),
-    # Message reads always send downloadMedia=true: media.url then points at the stored file.
     Route(
         "chats.messages",
         ("api", ":session", "chats", ":chatIdOrAll", "messages"),
@@ -143,19 +143,17 @@ ROUTES: Tuple[Route, ...] = (
             "sortBy": q_one_of("timestamp", "messageTimestamp"),
             "sortOrder": Q_ORDER,
             "merge": Q_BOOL,
-            "downloadMedia": q_one_of("true"),
             "filter.timestamp.gte": q_int(0, MAX_TIMESTAMP),
             "filter.timestamp.lte": q_int(0, MAX_TIMESTAMP),
             "filter.fromMe": Q_BOOL,
             "filter.ack": q_one_of("ERROR", "PENDING", "SERVER", "DEVICE", "READ", "PLAYED"),
         },
-        required={"downloadMedia": frozenset({"true"}), "limit": frozenset()},
+        required={"limit": frozenset()},
     ),
     Route(
         "chats.message",
         ("api", ":session", "chats", ":chatId", "messages", ":messageId"),
-        {"downloadMedia": q_one_of("true"), "merge": Q_BOOL},
-        required={"downloadMedia": frozenset({"true"})},
+        {"merge": Q_BOOL},
     ),
     Route(
         "contacts.list",

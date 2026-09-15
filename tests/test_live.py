@@ -1,9 +1,10 @@
-"""Opt-in live smoke test against the real WAHA: WAHA_CLI_LIVE=1 .venv/bin/python -m unittest tests.test_live
+"""Opt-in live smoke test against a real WAHA: WAHA_CLI_LIVE=1 uv run python -m unittest tests.test_live
 
-Read calls only, small limits. Message reads send downloadMedia=true, so ranges stay
-recent (at most 14 days) to avoid CDN backfills of old media. --save-media writes into a
-temporary directory that is deleted afterwards. Assertions are about shape, counts and
-redaction; nothing personal is printed.
+Uses the default server and its stored key (or WAHA_CLI_URL/WAHA_CLI_KEY). Read calls only,
+small limits. With WAHA's default WHATSAPP_DOWNLOAD_MEDIA=true, message reads fetch missing
+media, so ranges stay recent (at most 14 days) to avoid CDN backfills of old media.
+--save-media writes into a temporary directory that is deleted afterwards. Assertions are
+about shape, counts and redaction; nothing personal is printed.
 """
 
 import io
@@ -33,13 +34,11 @@ class LiveReadOnlySmoke(unittest.TestCase):
     def ok(self, *argv, env=None):
         code, out, err = run(*argv, env=env)
         self.assertEqual(code, 0, f"{argv}: exit {code}")
-        self.assertNotIn("/f-", out + err)
-        self.assertNotRegex(out + err, r"https?://[^\s\"]*/api/files/")
         return json.loads(out)
 
     def test_reads(self):
         self.assertIn("version", self.ok("version"))
-        self.assertIn("uptime", self.ok("server-status"))
+        self.assertIn("uptime", self.ok("status"))
         self.assertIsInstance(self.ok("sessions", "list"), list)
         self.assertIn("status", self.ok("sessions", "get"))
         self.assertIn("id", self.ok("me"))
@@ -116,7 +115,7 @@ class LiveReadOnlySmoke(unittest.TestCase):
             saved = [x for x in media if x.get("saved")]
             for x in saved:
                 self.assertTrue(os.path.getsize(x["saved"]) > 0)
-                self.assertRegex(x["url"], r"^files/[^/]+/[A-Za-z0-9-]+\.[A-Za-z0-9_-]+$")
+                self.assertRegex(x["url"], r"^https?://[^/]+/api/files/[^/]+/[A-Za-z0-9-]+\.[A-Za-z0-9_-]+$")
             self.assertTrue(all(x.get("saved") or x.get("error") for x in media))
             self.assertEqual(len(os.listdir(tmp)), len({x["saved"] for x in saved}))
             report("save-media", messages=len(msgs), media=len(media), saved=len(saved), errors=len(media) - len(saved),

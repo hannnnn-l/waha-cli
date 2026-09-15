@@ -1,5 +1,14 @@
 """Attachment details from a GOWS message payload."""
 
+FILES_MARKER = "/api/files/"
+
+
+def files_path(url):
+    """'<any origin>/api/files/default/X.jpg' -> 'default/X.jpg' (None if not a WAHA files URL)."""
+    if isinstance(url, str) and FILES_MARKER in url:
+        return url.split(FILES_MARKER, 1)[1]
+    return None
+
 
 def chat_id_from_message_id(message_id):
     parts = message_id.split("_") if isinstance(message_id, str) else []

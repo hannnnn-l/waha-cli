@@ -3,8 +3,10 @@ import json
 import os
 import tempfile
 import unittest
+import unittest.mock
 
-from tests.fakes import CAPABILITY_BASE, TEST_KEY, run_cli
+from tests.fakes import MEDIA_BASE, TEST_KEY, run_cli
+from waha_cli import __version__, client
 
 CHAT = "61400000000@c.us"
 GROUP = "120363000000000000@g.us"
@@ -28,10 +30,10 @@ def message(n, media_type=None, chat=CHAT, url=None):
     return msg
 
 
-class DownloadMediaAlwaysTrue(unittest.TestCase):
-    def test_every_message_request_sends_download_media_true(self):
+class NoDownloadMediaParameter(unittest.TestCase):
+    def test_message_requests_leave_download_media_to_the_server(self):
         mid = f"false_{CHAT}_3EB0000000000000000A"
-        url = f"{CAPABILITY_BASE}/api/files/default/3EB0000000000000000A.jpeg"
+        url = f"{MEDIA_BASE}/api/files/default/3EB0000000000000000A.jpeg"
 
         def handler(route, path, query):
             if route == "chats.messages":
@@ -53,12 +55,10 @@ class DownloadMediaAlwaysTrue(unittest.TestCase):
                 with self.subTest(argv):
                     code, out, err, transport, _ = run_cli(argv, handler)
                     self.assertEqual(code, 0, err)
-                    self.assertNotIn("waha-mcp.example.test", out + err)
                     calls = [c for c in transport.calls if c["route"] in ("chats.messages", "chats.message")]
                     self.assertTrue(calls)
                     for call in calls:
-                        self.assertEqual(call["query"]["downloadMedia"], "true", call["target"])
-                        self.assertNotIn("downloadMediaMimetypes", call["query"])
+                        self.assertFalse([k for k in call["query"] if k.startswith("downloadMedia")], call["target"])
 
     def test_raw_message_id_needs_chat(self):
         code, _, err, transport, _ = run_cli(["messages", "get", "3EB0000000000000000A"])
@@ -82,21 +82,28 @@ class KeyAndRedactionEndToEnd(unittest.TestCase):
         self.assertNotIn(TEST_KEY, out + err)
         self.assertIn("401", err)
 
-    def test_message_media_url_prefix_is_redacted(self):
-        url = f"{CAPABILITY_BASE}/api/files/default/3EB0000000000000000A.jpeg"
+    def test_media_url_printed_as_returned_and_media_key_redacted(self):
+        url = f"{MEDIA_BASE}/api/files/default/3EB0000000000000000A.jpeg"
         msg = message(10, "image/jpeg", url=url)
-        msg["body"] = f"see {url} and the bare prefix {CAPABILITY_BASE}/other"
         for argv in (["messages", "get", f"false_{CHAT}_3EB0000000000000000A"],
                      ["--raw", "messages", "get", f"false_{CHAT}_3EB0000000000000000A"],
                      ["-H", "messages", "get", f"false_{CHAT}_3EB0000000000000000A"]):
             with self.subTest(argv):
                 code, out, err, _, _ = run_cli(argv, lambda r, p, q: (200, msg))
                 self.assertEqual(code, 0, err)
-                self.assertNotIn("waha-mcp.example.test", out)
-                self.assertNotIn("0123456789abcdef0123456789abcdef", out)
-                self.assertIn("files/default/3EB0000000000000000A.jpeg", out)
+                self.assertIn(url, out)
         code, out, _, _, _ = run_cli(["--raw", "messages", "get", f"false_{CHAT}_3EB0000000000000000A"], lambda r, p, q: (200, msg))
         self.assertNotIn("c2VjcmV0LW1lZGlhLWtleQ==", out)  # mediaKey
+
+    def test_version_and_user_agent(self):
+        out = io.StringIO()
+        with self.assertRaises(SystemExit) as exit_, unittest.mock.patch("sys.stdout", out):
+            run_cli(["--version"])
+        self.assertEqual(exit_.exception.code, 0)
+        self.assertEqual(out.getvalue().strip(), f"waha-cli {__version__}")
+        _, _, _, transport, _ = run_cli(["version"], lambda r, p, q: (200, {}))
+        self.assertEqual(transport.calls[0]["headers"]["User-Agent"], f"waha-cli/{__version__}")
+        self.assertEqual(client.USER_AGENT, f"waha-cli/{__version__}")
 
     def test_session_config_secrets_redacted(self):
         session = {
@@ -144,20 +151,15 @@ class GuaranteesAcrossNewFeatures(unittest.TestCase):
             ]
             for argv in cases:
                 with self.subTest(argv):
-                    waha = FakeWaha(files={"default/AAA0000000000005.jpeg": f"{CAPABILITY_BASE}/x".encode()})
+                    waha = FakeWaha(files={"default/AAA0000000000005.jpeg": b"jpeg"})
                     code, out, err, transport, _ = run_cli(argv, waha, env_extra={"WAHA_CLI_PAGE_SIZE": "3"})
                     self.assertIn(code, (0, 9), err)
                     for call in transport.calls:
                         self.assertEqual(call["headers"]["X-Api-Key"], TEST_KEY)
                         self.assertNotIn(TEST_KEY, call["target"])
                         if call["route"] == "chats.messages":
-                            self.assertEqual(call["query"]["downloadMedia"], "true")
                             self.assertLessEqual(int(call["query"]["limit"]), 1000)
-                        if call["route"] == "chats.message":
-                            self.assertEqual(call["query"]["downloadMedia"], "true")
                     self.assertNotIn(TEST_KEY, out + err)
-                    self.assertNotIn("waha-mcp.example.test", out + err)
-                    self.assertNotIn("0123456789abcdef0123456789abcdef", out + err)
 
     def test_directory_sources_go_through_the_guard(self):
         from waha_cli import allowlist
@@ -169,9 +171,9 @@ class GuaranteesAcrossNewFeatures(unittest.TestCase):
         from tests.fakes import FakeTransport
 
         transport = FakeTransport()
-        client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", min_interval=0.1, timeout=5.0, _key=TEST_KEY),
-                                Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
-        ctx = Context(client, Redactor([TEST_KEY]), io.StringIO())
+        ro_client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", timeout=5.0, _key=TEST_KEY),
+                                   Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
+        ctx = Context(ro_client, Redactor([TEST_KEY]), io.StringIO())
         with self.assertRaises(allowlist.GuardError):
             ctx.directory("sessions").phone("90000000000002@lid")  # reserved session name
         self.assertEqual(transport.calls, [])
@@ -181,7 +183,7 @@ class CommandUrls(unittest.TestCase):
     def test_commands_build_expected_requests(self):
         cases = [
             (["version"], "/api/server/version"),
-            (["server-status"], "/api/server/status"),
+            (["status"], "/api/server/status"),
             (["sessions", "list", "--all"], "/api/sessions?all=true"),
             (["me"], "/api/sessions/default/me"),
             (["--session", "work", "me"], "/api/sessions/work/me"),
@@ -199,7 +201,7 @@ class CommandUrls(unittest.TestCase):
             (["lids", "list", "--limit", "5"], "/api/default/lids?limit=5"),
             (["lids", "count"], "/api/default/lids/count"),
             (["messages", "list", "all", "--since", "1757000000", "--until", "1757900000", "--from-me", "--limit", "4"],
-             "/api/default/chats/all/messages?limit=4&sortBy=timestamp&downloadMedia=true"
+             "/api/default/chats/all/messages?limit=4&sortBy=timestamp"
              "&filter.timestamp.gte=1757000000&filter.timestamp.lte=1757900000&filter.fromMe=true"),
         ]
         for argv, expected in cases:

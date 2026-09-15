@@ -21,10 +21,10 @@ ALLOWED = {
     "sessions.get": "/api/sessions/default",
     "sessions.me": "/api/sessions/default/me",
     "chats.list": "/api/default/chats?limit=5&offset=0&sortBy=conversationTimestamp&sortOrder=desc&merge=true",
-    "chats.messages": "/api/default/chats/61400000000@c.us/messages?limit=5&downloadMedia=true"
+    "chats.messages": "/api/default/chats/61400000000@c.us/messages?limit=5"
                       "&filter.timestamp.gte=1757000000&filter.timestamp.lte=1757900000&filter.fromMe=false&filter.ack=READ",
     "chats.message": "/api/default/chats/61400000000@c.us/messages/false_61400000000@c.us_3EB0ABCDEF0123456789"
-                     "?downloadMedia=true&merge=false",
+                     "?merge=false",
     "contacts.list": "/api/contacts/all?session=default&limit=10&sortBy=name&sortOrder=asc",
     "contacts.get": "/api/default/contacts/61400000000@c.us",
     "groups.list": "/api/default/groups?limit=5&sortBy=subject&exclude=participants",
@@ -181,7 +181,7 @@ class GuardTests(unittest.TestCase):
             "/api/files/default/.hidden",
             "/api/files/default/3EB0.jpeg\r\nX-Evil: 1",
             "/api/server/version%00",
-            "/api/default/chats/61400000000@c.us/messages?limit=1&downloadMedia=true&x=%ZZ",
+            "/api/default/chats/61400000000@c.us/messages?limit=1&x=%ZZ",
         ):
             with self.subTest(target):
                 with self.assertRaises(GuardError):
@@ -191,23 +191,19 @@ class GuardTests(unittest.TestCase):
         messages = "/api/default/chats/61400000000@c.us/messages"
         single = messages + "/false_61400000000@c.us_3EB0ABCDEF"
         for target in (
-            messages + "?limit=5",                                  # downloadMedia omitted
-            messages + "?limit=5&downloadMedia=false",              # message reads always send true
-            messages + "?limit=5&downloadMedia=1",
-            messages + "?limit=5&downloadMedia=True",
-            messages + "?downloadMedia=true",                       # limit omitted
-            messages + "?limit=5&downloadMedia=true&downloadMedia=true",
-            messages + "?limit=5&downloadMedia=true&x-api-key=abc",
-            messages + "?limit=5000&downloadMedia=true",
-            messages + "?limit=-1&downloadMedia=true",
-            messages + "?limit=5&downloadMedia=true&sortBy=body",
-            messages + "?limit=5&downloadMedia=true&filter.ack=SEEN",
-            messages + "?limit=5&downloadMedia=true&downloadMediaMimetypes=image/",
-            single,                                                 # downloadMedia omitted
-            single + "?merge=true",
-            single + "?downloadMedia=false",
-            single + "?downloadMedia=yes",
-            single + "?downloadMedia=true&downloadMediaMimetypes=image/",
+            messages + "?limit=5&downloadMedia=false",              # left to WHATSAPP_DOWNLOAD_MEDIA
+            messages + "?limit=5&downloadMedia=true",
+            messages,                                               # limit omitted
+            messages + "?limit=5&limit=5",
+            messages + "?limit=5&x-api-key=abc",
+            messages + "?limit=5000",
+            messages + "?limit=-1",
+            messages + "?limit=5&sortBy=body",
+            messages + "?limit=5&filter.ack=SEEN",
+            messages + "?limit=5&downloadMediaMimetypes=image/",
+            single + "?merge=yes",
+            single + "?downloadMedia=true",
+            single + "?downloadMediaMimetypes=image/",
             "/api/sessions?all=1",
             "/api/contacts/all?limit=5",                            # session omitted
             "/api/contacts/all?session=sessions",
@@ -221,7 +217,7 @@ class GuardTests(unittest.TestCase):
 
     def test_refused_requests_never_reach_the_transport(self):
         transport = FakeTransport()
-        config = Config(BASE, "default", min_interval=0.1, timeout=5.0, _key=TEST_KEY)
+        config = Config(BASE, "default", timeout=5.0, _key=TEST_KEY)
         client = ReadOnlyClient(config, Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
         for target in REFUSED_PATHS:
             with self.assertRaises(GuardError):
@@ -229,7 +225,7 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(GuardError):
             client.get_json(["api", "sendText"], {"phone": "1", "text": "x", "session": "default"})
         with self.assertRaises(GuardError):
-            client.get_json(["api", "default", "chats", "61400000000@c.us", "messages"], {"limit": 5})
+            client.get_json(["api", "default", "chats", "61400000000@c.us", "messages"], {"downloadMedia": True})
         with self.assertRaises(GuardError):
             client.download_file("default/../x", "/nonexistent/out")
         self.assertEqual(transport.calls, [])

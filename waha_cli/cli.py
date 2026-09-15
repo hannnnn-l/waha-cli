@@ -9,12 +9,12 @@ import sys
 import time
 from types import SimpleNamespace
 
-from . import allowlist, groups, media, output, paging
+from . import __version__, allowlist, groups, media, output, paging
 from . import config as cfg
 from .client import HttpError, NetworkError, ReadOnlyClient
 from .config import DEFAULT_PAGE_SIZE, ConfigError
 from .directory import Directory, is_group, is_lid, normalize_jid
-from .redact import Redactor, local_file_ref
+from .redact import Redactor
 from .timeparse import TimeParseError, parse_time
 
 EXIT_GUARD, EXIT_HTTP, EXIT_NETWORK, EXIT_CONFIG, EXIT_MEDIA, EXIT_IO, EXIT_USAGE = 3, 4, 5, 6, 7, 8, 2
@@ -192,14 +192,14 @@ def _save_media(ctx, msg, dest):
     Existing files are replaced. Sets media.saved to the local path, or media.error; returns True when saved.
     """
     target = _media_of(msg)
-    ref = local_file_ref(target.get("url"))
+    ref = media.files_path(target.get("url"))
     if not ref:  # a missing URL or WAHA's media.error is reported by _media_fields
         if target.get("url"):
             target["error"] = {"message": "media.url is not a WAHA files URL"}
         return False
     path = os.path.join(dest, os.path.basename(ref)) if os.path.isdir(dest) else dest
     try:
-        ctx.client.download_file(ref[len("files/"):], path)
+        ctx.client.download_file(ref, path)
     except (allowlist.GuardError, HttpError, NetworkError, OSError) as exc:
         target["error"] = {"message": str(exc)}
         return False
@@ -312,7 +312,7 @@ def cmd_version(ctx, args):
     return ctx.client.get_json(["api", "server", "version"]), None
 
 
-def cmd_server_status(ctx, args):
+def cmd_status(ctx, args):
     return ctx.client.get_json(["api", "server", "status"]), None
 
 
@@ -355,10 +355,7 @@ def cmd_chats_list(ctx, args):
 
 
 def _message_query(args):
-    query = {"downloadMedia": True}  # always: media.url then points at the stored file
-    if args.no_merge:
-        query["merge"] = False
-    return query
+    return {"merge": False} if args.no_merge else {}
 
 
 def fetch_message(ctx, session, chat_id, message_id, args):
@@ -380,7 +377,6 @@ def cmd_messages_list(ctx, args):
         "offset": None,
         "sortBy": "timestamp",
         "sortOrder": args.sort_order,
-        "downloadMedia": True,
         "filter.timestamp.gte": args.since,
         "filter.timestamp.lte": until,
         "filter.fromMe": args.from_me,
@@ -526,6 +522,8 @@ def build_parser():
         prog="waha-cli",
         description="Read-only access to a self-hosted WAHA (WhatsApp HTTP API). JSON output by default.",
     )
+    p.add_argument("--version", action="version", version=f"waha-cli {__version__}",
+                   help="print this CLI's version (`version` prints the WAHA server's)")
     p.add_argument("--server", default=None,
                    help="server name from `server list` (default: $WAHA_CLI_URL, else the default server)")
     p.add_argument("--session", default=None, help="WAHA session (default: $WAHA_CLI_SESSION or 'default')")
@@ -580,7 +578,7 @@ def build_parser():
     add(auth, "logout", cmd_auth_logout, "delete the stored key")
 
     add(sub, "version", cmd_version, "WAHA server version")
-    add(sub, "server-status", cmd_server_status, "WAHA server uptime/worker")
+    add(sub, "status", cmd_status, "WAHA server uptime/worker")
 
     sessions = sub.add_parser("sessions", help="sessions").add_subparsers(dest="sub", metavar="SUBCOMMAND")
     sessions.required = True
@@ -720,7 +718,7 @@ def _render(data, kind, args):
     return output.human_generic(data)
 
 
-def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=None, clock=None, sleep=None, now=None):
+def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=None, sleep=None, now=None):
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
     env = os.environ if env is None else env
@@ -738,8 +736,7 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=No
         nonlocal redactor
         config = cfg.build_config(url, key, env)
         redactor = Redactor(secrets=[config.api_key])
-        timing = {k: v for k, v in (("clock", clock), ("sleep", sleep)) if v is not None}
-        client = ReadOnlyClient(config, redactor, transport=transport, **timing)
+        client = ReadOnlyClient(config, redactor, transport=transport, **({"sleep": sleep} if sleep else {}))
         return Context(client, redactor, stderr, page_size=config.page_size, now=now or time.time)
 
     rt = SimpleNamespace(env=env, stdin=stdin or sys.stdin, stderr=stderr, connect=connect, exit_code=0,

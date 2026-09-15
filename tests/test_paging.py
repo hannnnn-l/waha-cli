@@ -60,7 +60,7 @@ class MessagePagingTests(unittest.TestCase):
                                              FakeWaha(many_messages(3)))
         self.assertEqual(code, 0, err)
         self.assertEqual([c["target"] for c in transport.calls],
-                         ["/api/default/chats/all/messages?limit=1000&sortBy=timestamp&downloadMedia=true"])
+                         ["/api/default/chats/all/messages?limit=1000&sortBy=timestamp"])
 
     def test_large_limit_never_exceeds_1000_per_request(self):
         code, _, err, transport, _ = run_cli(["messages", "list", "all", "--limit", "2500", "--no-names"],

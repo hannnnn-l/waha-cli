@@ -7,7 +7,9 @@ from urllib.parse import parse_qsl, urlsplit
 from waha_cli import cli
 
 TEST_KEY = "testkey_0123456789abcdef_SHOULD_NEVER_BE_PRINTED"
-CAPABILITY_BASE = "https://waha-mcp.example.test/f-0123456789abcdef0123456789abcdef"
+# WAHA builds media.url from its own WAHA_BASE_URL (default http://localhost:3000), which need not be the
+# origin the CLI talks to (http://127.0.0.1:3001 in these tests).
+MEDIA_BASE = "http://localhost:3000"
 
 
 class FakeResponse:
@@ -48,16 +50,13 @@ class FakeTransport:
 
 
 class FakeClock:
-    def __init__(self):
-        self.now = 1000.0
-        self.sleeps = []
+    """Records the client's retry back-off sleeps instead of sleeping."""
 
-    def clock(self):
-        return self.now
+    def __init__(self):
+        self.sleeps = []
 
     def sleep(self, seconds):
         self.sleeps.append(seconds)
-        self.now += seconds
 
 
 FAKE_NOW = 1_757_900_000
@@ -71,7 +70,7 @@ def run_cli(argv, handler=None, env_extra=None, transport=None, stdin=""):
     env.update(env_extra or {})
     out, err = io.StringIO(), io.StringIO()
     code = cli.main(argv, env=env, transport=transport, stdout=out, stderr=err, stdin=io.StringIO(stdin),
-                    clock=clock.clock, sleep=clock.sleep, now=lambda: FAKE_NOW)
+                    sleep=clock.sleep, now=lambda: FAKE_NOW)
     return code, out.getvalue(), err.getvalue(), transport, clock
 
 
@@ -236,12 +235,13 @@ class FakeWaha:
         raise AssertionError(f"unexpected route {route}")
 
     def _with_media(self, msg, query):
-        """downloadMedia=true: url of the stored file, else the error WAHA reports when the CDN refuses."""
+        """As with WHATSAPP_DOWNLOAD_MEDIA=true (WAHA's default): url of the stored file, else the CDN error."""
+        assert "downloadMedia" not in query, "the CLI must not pass downloadMedia"
         msg = json.loads(json.dumps(msg))
-        if msg["media"] and query.get("downloadMedia") == "true":
+        if msg["media"]:
             key = next((k for k in self.files if k.startswith(f"default/{msg['_data']['Info']['ID']}.")), None)
             if key:
-                msg["media"]["url"] = f"{CAPABILITY_BASE}/api/files/{key}"
+                msg["media"]["url"] = f"{MEDIA_BASE}/api/files/{key}"
             else:
                 msg["media"]["error"] = {"details": "Error: download failed with status code 403\n    at stack",
                                          "code": 13}

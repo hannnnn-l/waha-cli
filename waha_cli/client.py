@@ -1,9 +1,8 @@
 """The only network layer in this tool.
 
 Every request goes through allowlist.check_request() before a socket is
-opened. Requests are strictly sequential with a minimum gap, redirects are
-never followed, and no proxy is used (plain http.client to the configured origin;
-HTTPS certificates are verified).
+opened. Requests are sequential, redirects are never followed, and no proxy is
+used (plain http.client to the configured origin; HTTPS certificates are verified).
 """
 
 import http.client
@@ -13,11 +12,10 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 
-from . import allowlist
-from .redact import learn_prefixes
+from . import __version__, allowlist
 
 RETRY_STATUSES = {429, 502, 503, 504}
-USER_AGENT = "waha-cli-readonly/1.0"
+USER_AGENT = f"waha-cli/{__version__}"
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
 
@@ -69,15 +67,12 @@ class _Response:
 
 
 class ReadOnlyClient:
-    def __init__(self, config, redactor, transport=None, clock=time.monotonic, sleep=time.sleep):
+    def __init__(self, config, redactor, transport=None, sleep=time.sleep):
         self.base_url = config.base_url
         self._key = config.api_key
-        self.min_interval = config.min_interval
         self.redactor = redactor
         self.transport = transport or HttpTransport(config.timeout)
-        self._clock = clock
-        self._sleep = sleep
-        self._last_end = None
+        self._sleep = sleep  # only for the retry back-off
         self.request_log = []  # (route_id, target) of requests actually sent
 
     # URL building -------------------------------------------------------
@@ -107,7 +102,6 @@ class ReadOnlyClient:
             data = json.loads(body.decode("utf-8")) if body else None
         except (UnicodeDecodeError, ValueError):
             raise HttpError(resp.status, checked.route.id, "response was not JSON") from None
-        learn_prefixes(self.redactor, data)
         return data
 
     def download_file(self, files_path, dest_path):
@@ -142,7 +136,6 @@ class ReadOnlyClient:
         }
         attempts = 2  # one retry on RETRY_STATUSES
         for attempt in range(attempts):
-            self._pace()
             try:
                 self.request_log.append((checked.route.id, checked.target))
                 resp = self.transport.open(checked, headers)
@@ -150,8 +143,6 @@ class ReadOnlyClient:
                 raise NetworkError(
                     self.redactor.text(f"network error for {checked.route.id}: {type(exc).__name__}: {exc}")
                 ) from None
-            finally:
-                self._last_end = self._clock()
             if 200 <= resp.status < 300:
                 return resp, checked
             if resp.status in RETRY_STATUSES and attempt + 1 < attempts:
@@ -161,13 +152,6 @@ class ReadOnlyClient:
             detail = self._error_detail(resp)
             raise HttpError(resp.status, checked.route.id, self.redactor.text(detail))
         raise AssertionError("unreachable")
-
-    def _pace(self):
-        if self._last_end is None:
-            return
-        wait = self._last_end + self.min_interval - self._clock()
-        if wait > 0:
-            self._sleep(wait)
 
     @staticmethod
     def _error_detail(resp):
