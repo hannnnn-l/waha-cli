@@ -2,7 +2,8 @@
 
 Every request goes through allowlist.check_request() before a socket is
 opened. Requests are strictly sequential with a minimum gap, redirects are
-never followed, and no proxy is used (plain http.client to the loopback origin).
+never followed, and no proxy is used (plain http.client to the configured origin;
+HTTPS certificates are verified).
 """
 
 import http.client
@@ -39,7 +40,11 @@ class HttpTransport:
         self.timeout = timeout
 
     def open(self, checked, headers):
-        conn = http.client.HTTPConnection(checked.host, checked.port, timeout=self.timeout)
+        https = checked.scheme == "https"
+        connection = http.client.HTTPSConnection if https else http.client.HTTPConnection
+        # Explicit default port: with port=None, http.client would parse a bare IPv6 host's last group as the port.
+        port = checked.port or (443 if https else 80)
+        conn = connection(checked.host, port, timeout=self.timeout)
         try:
             conn.request("GET", checked.target, headers=headers)
             resp = conn.getresponse()

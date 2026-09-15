@@ -4,6 +4,7 @@ import stat
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import keyring
 import keyring.errors
@@ -45,16 +46,19 @@ class KeyringTestCase(unittest.TestCase):
     backend = MemoryKeyring
 
     def setUp(self):
-        self._previous = keyring.get_keyring()
+        # Patch the module functions rather than set_keyring(): no host keyring backend or keyringrc is loaded.
         self.keyring = self.backend()
-        keyring.set_keyring(self.keyring)
+        patcher = mock.patch.multiple(keyring, get_password=self.keyring.get_password,
+                                      set_password=self.keyring.set_password,
+                                      delete_password=self.keyring.delete_password)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.config_dir = os.path.join(self._tmp.name, "waha-cli")
         # No WAHA_CLI_URL / WAHA_CLI_KEY: resolution goes through the config file and the keyring.
         self.env = {"WAHA_CLI_URL": "", "WAHA_CLI_KEY": "", "WAHA_CLI_CONFIG_DIR": self.config_dir}
 
     def tearDown(self):
-        keyring.set_keyring(self._previous)
         self._tmp.cleanup()
 
     def cli(self, *argv, handler=None, stdin="", env=None):
@@ -97,8 +101,10 @@ class ServerTests(KeyringTestCase):
             self.assertNotIn(TEST_KEY, fh.read())
 
     def test_add_validates_url_and_reserved_name(self):
-        code, _, err, _, _ = self.cli("server", "add", "lan", "http://192.168.0.86:3001")
+        code, _, err, _, _ = self.cli("server", "add", "lan", "http://192.168.0.86:3001/api")
         self.assertEqual(code, 6, err)
+        added, _, _ = self.ok("server", "add", "lan", "http://192.168.0.86:3001")
+        self.assertEqual(added["url"], "http://192.168.0.86:3001")
         code, _, err, _, _ = self.cli("server", "add", "env", "http://127.0.0.1:3001")
         self.assertEqual(code, 2, err)
 
@@ -205,13 +211,19 @@ class MissingBackendTests(KeyringTestCase):
 
 
 class BaseUrlTests(unittest.TestCase):
-    def test_loopback_only(self):
-        self.assertEqual(validate_base_url("http://127.0.0.1:3001"), "http://127.0.0.1:3001")
-        self.assertEqual(validate_base_url("http://localhost:3001/"), "http://localhost:3001")
-        self.assertEqual(validate_base_url("http://[::1]:3001"), "http://[::1]:3001")
-        for bad in ("http://192.168.0.86:3001", "https://127.0.0.1:3001", "http://127.0.0.1",
-                    "http://127.0.0.1:3001/api", "http://u:p@127.0.0.1:3001", "http://127.0.0.1:3001?x=1",
-                    "http://127.0.0.2.example:3001", "ftp://127.0.0.1:21"):
+    def test_bare_http_or_https_origin(self):
+        for raw, expected in (
+            ("http://127.0.0.1:3001", "http://127.0.0.1:3001"),
+            ("http://localhost:3001/", "http://localhost:3001"),
+            ("http://[::1]:3001", "http://[::1]:3001"),
+            ("http://192.168.0.86:3001", "http://192.168.0.86:3001"),
+            ("HTTPS://WAHA.Example.test", "https://waha.example.test"),
+            ("https://waha.example.test:8443/", "https://waha.example.test:8443"),
+        ):
+            with self.subTest(raw):
+                self.assertEqual(validate_base_url(raw), expected)
+        for bad in ("http://127.0.0.1:3001/api", "http://u:p@127.0.0.1:3001", "http://127.0.0.1:3001?x=1",
+                    "http://127.0.0.1:3001#x", "ftp://127.0.0.1:21", "127.0.0.1:3001", "http://", "http://host:99999"):
             with self.subTest(bad):
                 with self.assertRaises(ConfigError):
                     validate_base_url(bad)

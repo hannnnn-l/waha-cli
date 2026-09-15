@@ -120,6 +120,52 @@ class GuardTests(unittest.TestCase):
         with self.assertRaises(GuardError):
             check_request("GET", BASE + target + "#frag", BASE)
 
+    def test_any_configured_origin_is_accepted(self):
+        target = ALLOWED["server.version"]
+        for base, scheme, host, port in (
+            ("http://192.168.0.86:3001", "http", "192.168.0.86", 3001),
+            ("https://waha.example.test", "https", "waha.example.test", None),
+            ("http://[fd00::1]:3001", "http", "fd00::1", 3001),
+        ):
+            with self.subTest(base):
+                checked = check_request("GET", base + target, base)
+                self.assertEqual((checked.scheme, checked.host, checked.port), (scheme, host, port))
+                with self.assertRaises(GuardError):
+                    check_request("GET", BASE + target, base)
+
+    def test_transport_uses_tls_for_https(self):
+        from unittest import mock
+        from waha_cli import client as client_module
+
+        opened = []
+
+        class FakeConnection:
+            def __init__(self, host, port, timeout):
+                opened.append((type(self).__name__, host, port))
+
+            def request(self, method, target, headers):
+                raise OSError("stop before the network")
+
+            def close(self):
+                pass
+
+        class HTTPSConnection(FakeConnection):
+            pass
+
+        class HTTPConnection(FakeConnection):
+            pass
+
+        with mock.patch.object(client_module.http.client, "HTTPSConnection", HTTPSConnection), \
+                mock.patch.object(client_module.http.client, "HTTPConnection", HTTPConnection):
+            transport = client_module.HttpTransport(timeout=5)
+            for base in ("https://waha.example.test", "http://[fd00::1]", "http://127.0.0.1:3001"):
+                checked = check_request("GET", base + ALLOWED["server.version"], base)
+                with self.assertRaises(OSError):
+                    transport.open(checked, {})
+        self.assertEqual(opened, [("HTTPSConnection", "waha.example.test", 443),
+                                  ("HTTPConnection", "fd00::1", 80),
+                                  ("HTTPConnection", "127.0.0.1", 3001)])
+
     def test_path_tricks_refused(self):
         for target in (
             "/api/files/default/../../etc/passwd",
@@ -175,7 +221,7 @@ class GuardTests(unittest.TestCase):
 
     def test_refused_requests_never_reach_the_transport(self):
         transport = FakeTransport()
-        config = Config(BASE, "default", None, 0.1, 5.0, TEST_KEY)
+        config = Config(BASE, "default", min_interval=0.1, timeout=5.0, _key=TEST_KEY)
         client = ReadOnlyClient(config, Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
         for target in REFUSED_PATHS:
             with self.assertRaises(GuardError):

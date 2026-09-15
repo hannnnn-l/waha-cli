@@ -25,34 +25,31 @@ DEFAULT_MIN_INTERVAL = 0.25  # seconds between any two requests
 DEFAULT_TIMEOUT = 600.0
 DEFAULT_PAGE_SIZE = 1000  # items per request when a listing is paged (allowlist maximum)
 
-LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
-
-
 class ConfigError(Exception):
     pass
 
 
 def validate_base_url(raw):
-    """Accept only a bare http:// loopback origin; return it normalised."""
+    """Accept a bare http(s) origin (any host, optional port); return it normalised."""
     try:
-        parts = urlsplit(raw)
+        parts = urlsplit(raw.strip())
         port = parts.port
     except ValueError:
         raise ConfigError("base URL is not a valid URL") from None
+    scheme = parts.scheme.lower()
     host = (parts.hostname or "").lower()
     if (
-        parts.scheme != "http"
-        or host not in LOOPBACK_HOSTS
+        scheme not in ("http", "https")
+        or not host
         or parts.username is not None
         or parts.password is not None
         or parts.path not in ("", "/")
         or parts.query
         or parts.fragment
-        or port is None
     ):
-        raise ConfigError("base URL must be a bare http loopback origin with a port, e.g. http://127.0.0.1:3001")
-    netloc = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    return f"http://{netloc}"
+        raise ConfigError("base URL must be a bare http(s) origin, e.g. http://127.0.0.1:3001 or https://waha.example.com")
+    netloc = f"[{host}]" if ":" in host else host
+    return f"{scheme}://{netloc}" + (f":{port}" if port is not None else "")
 
 
 # ------------------------------------------------------------------ config file

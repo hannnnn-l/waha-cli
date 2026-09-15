@@ -564,7 +564,7 @@ def build_parser():
     servers.required = True
     sp = add(servers, "add", cmd_server_add, "add or update a server")
     sp.add_argument("name")
-    sp.add_argument("url", help="loopback origin, e.g. http://127.0.0.1:3001")
+    sp.add_argument("url", help="http(s) origin, e.g. http://127.0.0.1:3001")
     sp.add_argument("--default", dest="make_default", action="store_true", help="make it the default server")
     add(servers, "list", cmd_server_list, "configured servers")
     add(servers, "use", cmd_server_use, "set the default server").add_argument("name")

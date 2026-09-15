@@ -169,7 +169,7 @@ class GuaranteesAcrossNewFeatures(unittest.TestCase):
         from tests.fakes import FakeTransport
 
         transport = FakeTransport()
-        client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", None, 0.1, 5.0, TEST_KEY),
+        client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", min_interval=0.1, timeout=5.0, _key=TEST_KEY),
                                 Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
         ctx = Context(client, Redactor([TEST_KEY]), io.StringIO())
         with self.assertRaises(allowlist.GuardError):

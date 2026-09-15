@@ -1,6 +1,6 @@
 """Client-side guard: the only requests this tool can put on the wire.
 
-A request passes only if it is a GET, goes to the configured loopback origin,
+A request passes only if it is a GET, goes to the configured server's origin,
 matches exactly one route below segment by segment (each parameter validated),
 and carries only that route's query parameters, each with a valid value.
 Anything else raises GuardError before any network access.
@@ -188,8 +188,9 @@ class CheckedRequest:
     params: Dict[str, str]
     query: Dict[str, str]
     host: str
-    port: int
+    port: Optional[int]
     target: str  # path?query exactly as it goes on the wire
+    scheme: str = "http"
 
 
 def _decode_segment(raw):
@@ -237,7 +238,7 @@ def check_request(method, url, base_url):
     if parts.username is not None or parts.password is not None or parts.fragment or "#" in url:
         raise GuardError("credentials or fragment in URL")
     if (parts.scheme, (parts.hostname or "").lower(), port) != _origin(base_url):
-        raise GuardError("origin is not the configured WAHA loopback origin")
+        raise GuardError("origin is not the configured WAHA origin")
     path = parts.path
     if not path.startswith("/") or path.endswith("/") or "//" in path:
         raise GuardError("malformed path")
@@ -274,7 +275,7 @@ def check_request(method, url, base_url):
             raise GuardError(f"{route.id} requires {key} in {sorted(allowed)}")
 
     target = path + ("?" + parts.query if parts.query else "")
-    return CheckedRequest(route, params, query, parts.hostname, port, target)
+    return CheckedRequest(route, params, query, parts.hostname, port, target, parts.scheme)
 
 
 def describe():
