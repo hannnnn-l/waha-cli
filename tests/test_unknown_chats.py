@@ -67,7 +67,7 @@ class MessagesListExistenceTests(unittest.TestCase):
         self.assertIn("--no-merge", err)
         self.assertIn(ALICE_LID, err)
 
-    def test_only_allowlisted_store_reads(self):
+    def test_only_store_reads(self):
         _, _, _, transport, _ = self.run_list("000@c.us")
         self.assertLessEqual(set(transport.routes()), {"chats.messages", "chats.list", "lids.list", "contacts.list"})
 

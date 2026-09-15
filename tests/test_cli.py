@@ -121,15 +121,9 @@ class KeyAndRedactionEndToEnd(unittest.TestCase):
             self.assertNotIn(secret, out)
         self.assertIn("hooks.example.test", out)
 
-    def test_routes_command_needs_no_key_or_network(self):
-        code, out, err, transport, _ = run_cli(["routes"], env_extra={"WAHA_CLI_KEY": "", "WAHA_CLI_URL": ""})
-        self.assertEqual(code, 0, err)
-        self.assertEqual(transport.calls, [])
-        self.assertTrue(all(r["method"] == "GET" for r in json.loads(out)))
-
 
 class GuaranteesAcrossNewFeatures(unittest.TestCase):
-    """Names, existence checks, paging, --save-media and attachment keep the read-only guarantees."""
+    """Names, existence checks, paging, --save-media and attachment send the key only as a header."""
 
     def test_sweep(self):
         from tests.fakes import ALICE_PN, FakeWaha
@@ -160,23 +154,6 @@ class GuaranteesAcrossNewFeatures(unittest.TestCase):
                         if call["route"] == "chats.messages":
                             self.assertLessEqual(int(call["query"]["limit"]), 1000)
                     self.assertNotIn(TEST_KEY, out + err)
-
-    def test_directory_sources_go_through_the_guard(self):
-        from waha_cli import allowlist
-        from waha_cli.cli import Context
-        from waha_cli.client import ReadOnlyClient
-        from waha_cli.config import Config
-        from waha_cli.redact import Redactor
-
-        from tests.fakes import FakeTransport
-
-        transport = FakeTransport()
-        ro_client = ReadOnlyClient(Config("http://127.0.0.1:3001", "default", timeout=5.0, _key=TEST_KEY),
-                                   Redactor([TEST_KEY]), transport=transport, sleep=lambda s: None)
-        ctx = Context(ro_client, Redactor([TEST_KEY]), io.StringIO())
-        with self.assertRaises(allowlist.GuardError):
-            ctx.directory("sessions").phone("90000000000002@lid")  # reserved session name
-        self.assertEqual(transport.calls, [])
 
 
 class CommandUrls(unittest.TestCase):
@@ -210,12 +187,13 @@ class CommandUrls(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 self.assertEqual([c["target"] for c in transport.calls], [expected])
 
-    def test_invalid_ids_rejected_before_network(self):
-        for argv in (["contacts", "get", "../keys"], ["groups", "get", "notagroup"],
-                     ["messages", "list", "sendText"], ["--session", "sessions", "me"]):
+    def test_dot_path_components_refused_before_network(self):
+        for argv in (["contacts", "get", "../keys"], ["messages", "list", ".."], ["--session", ".", "me"],
+                     ["groups", "get", "x/../../keys"], ["labels", "chats", "..\\keys"]):
             with self.subTest(argv):
                 code, out, err, transport, _ = run_cli(argv)
-                self.assertNotEqual(code, 0)
+                self.assertEqual(code, 3, err)
+                self.assertIn("refused", err)
                 self.assertEqual(transport.calls, [])
 
 

@@ -1,6 +1,6 @@
 """Servers, keys and tuning settings.
 
-Modelled on the erp CLI. A config file lists named WAHA servers (name -> URL, plus the
+A config file lists named WAHA servers (name -> URL, plus the
 default); it holds no secrets. Each server's API key lives in the OS keyring through the
 `keyring` library, under service "waha-cli" with the server name as the account.
 Environment overrides for scripts: WAHA_CLI_URL (+ WAHA_CLI_KEY) defines an ad-hoc server
@@ -22,7 +22,8 @@ DEFAULT_SESSION = "default"
 # Per-request socket timeout. A message page returns only after WAHA has fetched every missing
 # attachment on it, each bounded by WAHA's own 10-minute DownloadMedia deadline.
 DEFAULT_TIMEOUT = 600.0
-DEFAULT_PAGE_SIZE = 1000  # items per request when a listing is paged (allowlist maximum)
+DEFAULT_PAGE_SIZE = 1000  # items per request when a listing is paged (maximum)
+
 
 class ConfigError(Exception):
     pass

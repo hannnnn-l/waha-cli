@@ -1,9 +1,8 @@
 """Transparent limit/offset paging over WAHA listing routes.
 
-WAHA accepts any limit, but this tool caps a single request at 1000 items
-(allowlist). Larger --limit values and --all-pages are served by sequential
-requests of at most `page_size` items, paced by the client like any other
-request. Items are de-duplicated by id across pages.
+WAHA accepts any limit, but this tool caps a single request at 1000 items.
+Larger --limit values and --all-pages are served by sequential requests of at
+most `page_size` items. Items are de-duplicated by id across pages.
 
 `--limit N` keeps its single-request meaning: N rows are scanned from --offset,
 so a paged result equals what one request with limit=N would return. For

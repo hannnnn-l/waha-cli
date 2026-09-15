@@ -103,7 +103,7 @@ class SaveMediaTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         items = media_by_raw_id(out)
         self.assertIn("network error", items["AAA0000000000005"]["error"]["message"])
-        self.assertIn("refused by read-only allowlist", items["AAA0000000000006"]["error"]["message"])
+        self.assertIn("refused: '.' or '..'", items["AAA0000000000006"]["error"]["message"])
         self.assertEqual(items["AAA0000000000007"], {"error": {"message": "WAHA returned no media URL"}})
         self.assertIn('"saveMedia": {"saved": 0, "errors": 3}', err)
         self.assertEqual([c["path"] for c in transport.calls if c["route"] == "files.get"], ["/api/files/" + IMAGE])

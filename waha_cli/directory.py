@@ -11,7 +11,7 @@ The messages themselves add Info.SenderAlt / RecipientAlt (the phone-number
 address GOWS attaches to @lid-addressed messages) and Info.PushName.
 
 Never used: /lids/{lid}, /lids/pn/{pn}, contacts check-exists/about/profile
-pictures. They can make live WhatsApp queries and aren't allowlisted.
+pictures. They can make live WhatsApp queries, so the CLI never calls them.
 """
 
 from . import media

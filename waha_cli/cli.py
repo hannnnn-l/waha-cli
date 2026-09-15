@@ -9,15 +9,15 @@ import sys
 import time
 from types import SimpleNamespace
 
-from . import __version__, allowlist, groups, media, output, paging
+from . import __version__, groups, media, output, paging
 from . import config as cfg
-from .client import HttpError, NetworkError, ReadOnlyClient
+from .client import Client, HttpError, NetworkError, RefusedError
 from .config import DEFAULT_PAGE_SIZE, ConfigError
 from .directory import Directory, is_group, is_lid, normalize_jid
 from .redact import Redactor
 from .timeparse import TimeParseError, parse_time
 
-EXIT_GUARD, EXIT_HTTP, EXIT_NETWORK, EXIT_CONFIG, EXIT_MEDIA, EXIT_IO, EXIT_USAGE = 3, 4, 5, 6, 7, 8, 2
+EXIT_REFUSED, EXIT_HTTP, EXIT_NETWORK, EXIT_CONFIG, EXIT_MEDIA, EXIT_IO, EXIT_USAGE = 3, 4, 5, 6, 7, 8, 2
 EXIT_NOT_FOUND = 9
 
 
@@ -49,14 +49,8 @@ def _time_arg(value):
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
-def _checked(kind, value):
-    if not allowlist.SEGMENT[kind](value):
-        raise CliError(f"invalid {kind}: {value!r}", EXIT_USAGE)
-    return value
-
-
 def _session(args):
-    return _checked("session", args.session)
+    return args.session
 
 
 def _resolve_chat(args):
@@ -64,7 +58,7 @@ def _resolve_chat(args):
     chat = getattr(args, "chat", None) or media.chat_id_from_message_id(args.message_id)
     if not chat:
         raise CliError("a raw message id needs --chat CHAT_ID", EXIT_USAGE)
-    return _checked("chatId", chat)
+    return chat
 
 
 def _page_args(args):
@@ -167,7 +161,7 @@ def _fetch_in_chat(ctx, session, chat, args):
     """Fetch a message; with --chat, check the chat exists and holds this message.
 
     WAHA looks messages up by raw id only and ignores the chat in the path, so the
-    check is done here, from allowlisted store reads, before any file is saved.
+    check is done here, from store reads, before any file is saved.
     """
     try:
         msg = fetch_message(ctx, session, chat, args.message_id, args)
@@ -200,7 +194,7 @@ def _save_media(ctx, msg, dest):
     path = os.path.join(dest, os.path.basename(ref)) if os.path.isdir(dest) else dest
     try:
         ctx.client.download_file(ref, path)
-    except (allowlist.GuardError, HttpError, NetworkError, OSError) as exc:
+    except (RefusedError, HttpError, NetworkError, OSError) as exc:
         target["error"] = {"message": str(exc)}
         return False
     target["saved"] = os.path.abspath(path)
@@ -221,10 +215,6 @@ def _media_of(message):
 
 
 # ------------------------------------------------- local commands (no key needed up front)
-def cmd_routes(rt, args):
-    return allowlist.describe(), None
-
-
 def cmd_server_add(rt, args):
     if args.name == cfg.ENV_SERVER:
         raise CliError(f"{cfg.ENV_SERVER!r} is reserved for WAHA_CLI_URL", EXIT_USAGE)
@@ -321,7 +311,7 @@ def cmd_sessions_list(ctx, args):
 
 
 def cmd_sessions_get(ctx, args):
-    name = _checked("session", args.name or args.session)
+    name = args.name or args.session
     return _redact_session(ctx.client.get_json(["api", "sessions", name])), None
 
 
@@ -364,7 +354,7 @@ def fetch_message(ctx, session, chat_id, message_id, args):
 
 def cmd_messages_list(ctx, args):
     session = _session(args)
-    chat = args.chat_id if args.chat_id == "all" else _checked("chatId", args.chat_id)
+    chat = args.chat_id
     _page_args(args)
     if args.save_media:
         _make_dir(args.save_media)
@@ -401,7 +391,6 @@ def cmd_messages_list(ctx, args):
 
 def cmd_messages_get(ctx, args):
     session = _session(args)
-    _checked("messageId", args.message_id)
     msg = _fetch_in_chat(ctx, session, _resolve_chat(args), args)
     return _prepare_messages(ctx, session, msg, args), "messages"
 
@@ -431,7 +420,7 @@ def cmd_contacts_list(ctx, args):
 
 def cmd_contacts_get(ctx, args):
     session = _session(args)
-    contact = _checked("contactId", args.contact_id)
+    contact = args.contact_id
     data = ctx.client.get_json(["api", session, "contacts", contact])
     empty = isinstance(data, dict) and not data.get("name") and not data.get("pushname")
     if empty and (is_lid(contact) or contact.endswith("@c.us")):
@@ -439,7 +428,7 @@ def cmd_contacts_get(ctx, args):
         # @lid, so look for the same person under the other form.
         directory = ctx.directory(session)
         alias = None if directory.has_contact(contact) else directory.contact_alias(contact)
-        if alias and allowlist.SEGMENT["contactId"](alias):
+        if alias:
             data = ctx.client.get_json(["api", session, "contacts", alias])
     return data, None
 
@@ -464,12 +453,12 @@ def cmd_groups_count(ctx, args):
 
 
 def cmd_groups_get(ctx, args):
-    data = ctx.client.get_json(["api", _session(args), "groups", _checked("groupId", args.group_id)])
+    data = ctx.client.get_json(["api", _session(args), "groups", args.group_id])
     return (data if args.raw else groups.group(data)), None
 
 
 def cmd_groups_participants(ctx, args):
-    gid = _checked("groupId", args.group_id)
+    gid = args.group_id
     data = ctx.client.get_json(["api", _session(args), "groups", gid, "participants", "v2"])
     return (data if args.raw else groups.participants(data)), "participants"
 
@@ -479,12 +468,12 @@ def cmd_labels_list(ctx, args):
 
 
 def cmd_labels_for_chat(ctx, args):
-    chat = _checked("chatId", args.chat_id)
+    chat = args.chat_id
     return ctx.client.get_json(["api", _session(args), "labels", "chats", chat]), "labels"
 
 
 def cmd_labels_chats(ctx, args):
-    label = _checked("labelId", args.label_id)
+    label = args.label_id
     return ctx.client.get_json(["api", _session(args), "labels", label, "chats"]), "ids"
 
 
@@ -502,7 +491,6 @@ def cmd_lids_count(ctx, args):
 
 def cmd_attachment(ctx, args):
     session = _session(args)
-    _checked("messageId", args.message_id)
     chat = _resolve_chat(args)
     _make_dir(args.output if args.output.endswith(os.sep) else os.path.dirname(os.path.abspath(args.output)))
     msg = _fetch_in_chat(ctx, session, chat, args)
@@ -554,7 +542,6 @@ def build_parser():
         sp.add_argument("--no-names", action="store_true",
                         help="don't add chatName/chatPhone/fromName/fromPhone (saves the directory lookups)")
 
-    add(sub, "routes", cmd_routes, "print the client-side allowlist of read routes").set_defaults(local=True)
 
     servers_p = sub.add_parser("server", help="the WAHA servers this machine can reach")
     servers_p.set_defaults(local=True)
@@ -675,7 +662,7 @@ class Context:
         print(self._redactor.text(json.dumps(self._redactor.data(payload))), file=self._stderr)
 
     def directory(self, session):
-        """Names and id aliases for `session`, loaded lazily from allowlisted store reads, in memory only."""
+        """Names and id aliases for `session`, loaded lazily from store reads, in memory only."""
         if session not in self._directories:
             def listing(segments, query, key=None):
                 return lambda: paging.fetch(self.client, segments, query, all_pages=True,
@@ -736,7 +723,7 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=No
         nonlocal redactor
         config = cfg.build_config(url, key, env)
         redactor = Redactor(secrets=[config.api_key])
-        client = ReadOnlyClient(config, redactor, transport=transport, **({"sleep": sleep} if sleep else {}))
+        client = Client(config, redactor, transport=transport, **({"sleep": sleep} if sleep else {}))
         return Context(client, redactor, stderr, page_size=config.page_size, now=now or time.time)
 
     rt = SimpleNamespace(env=env, stdin=stdin or sys.stdin, stderr=stderr, connect=connect, exit_code=0,
@@ -751,10 +738,10 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=No
                 raise ConfigError("WAHA_CLI_URL is set but WAHA_CLI_KEY is not" if name == cfg.ENV_SERVER
                                   else f"no API key stored for server {name!r}; run `waha-cli auth login`")
             data, kind = args.func(connect(url, key), args)
-    except allowlist.GuardError as exc:
-        return fail(str(exc), EXIT_GUARD)
+    except RefusedError as exc:
+        return fail(str(exc), EXIT_REFUSED)
     except HttpError as exc:
-        return fail(str(exc), EXIT_HTTP, status=exc.status, route=exc.route_id)
+        return fail(str(exc), EXIT_HTTP, status=exc.status, path=exc.path)
     except NetworkError as exc:
         return fail(str(exc), EXIT_NETWORK)
     except ConfigError as exc:

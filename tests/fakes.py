@@ -1,8 +1,9 @@
-"""Test doubles: a transport that records guarded requests and never touches the network."""
+"""Test doubles: a transport that records requests and never touches the network."""
 
 import io
 import json
-from urllib.parse import parse_qsl, urlsplit
+import re
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from waha_cli import cli
 
@@ -30,19 +31,51 @@ class FakeResponse:
         self.closed = True
 
 
+# Test-side names for the WAHA routes the CLI calls, so handlers can dispatch on them.
+_SEG = r"[^/]+"
+ROUTES = [(name, re.compile("^" + pattern.replace("{}", _SEG) + "$")) for name, pattern in (
+    ("server.version", "/api/server/version"),
+    ("server.status", "/api/server/status"),
+    ("sessions.list", "/api/sessions"),
+    ("sessions.me", "/api/sessions/{}/me"),
+    ("sessions.get", "/api/sessions/{}"),
+    ("contacts.list", "/api/contacts/all"),
+    ("files.get", "/api/files/{}/{}"),
+    ("chats.list", "/api/{}/chats"),
+    ("chats.messages", "/api/{}/chats/{}/messages"),
+    ("chats.message", "/api/{}/chats/{}/messages/{}"),
+    ("contacts.get", "/api/{}/contacts/{}"),
+    ("groups.count", "/api/{}/groups/count"),
+    ("groups.list", "/api/{}/groups"),
+    ("groups.participants", "/api/{}/groups/{}/participants/v2"),
+    ("groups.get", "/api/{}/groups/{}"),
+    ("labels.list", "/api/{}/labels"),
+    ("labels.forChat", "/api/{}/labels/chats/{}"),
+    ("labels.chats", "/api/{}/labels/{}/chats"),
+    ("lids.count", "/api/{}/lids/count"),
+    ("lids.list", "/api/{}/lids"),
+)]
+
+
+def route_name(path):
+    return next((name for name, pattern in ROUTES if pattern.match(path)), None)
+
+
 class FakeTransport:
-    """handler(route_id, path, query) -> (status, body)."""
+    """handler(route_name, path, query) -> (status, body). The path is percent-decoded."""
 
     def __init__(self, handler=None):
-        self.handler = handler or (lambda route_id, path, query: (200, {}))
+        self.handler = handler or (lambda route, path, query: (200, {}))
         self.calls = []
 
-    def open(self, checked, headers):
-        parts = urlsplit(checked.target)
+    def open(self, request, headers):
+        parts = urlsplit(request.target)
+        path = unquote(parts.path)
+        route = route_name(parts.path)
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
-        self.calls.append({"route": checked.route.id, "target": checked.target, "path": parts.path,
-                           "query": query, "headers": dict(headers)})
-        status, body = self.handler(checked.route.id, parts.path, query)
+        self.calls.append({"route": route, "target": request.target, "path": path, "query": query,
+                           "headers": dict(headers), "origin": (request.scheme, request.host, request.port)})
+        status, body = self.handler(route, path, query)
         return FakeResponse(status, body)
 
     def routes(self):

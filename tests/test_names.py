@@ -1,4 +1,4 @@
-"""Fix 1: names for lids/phones, from allowlisted store reads only."""
+"""Names for lids/phones, from store reads only."""
 
 import json
 import unittest
@@ -48,7 +48,7 @@ class EnrichmentTests(unittest.TestCase):
         for field in ("chatName", "chatPhone", "fromName", "fromPhone"):
             self.assertIsNone(carol[field], field)
 
-    def test_sources_fetched_once_and_only_allowlisted_reads(self):
+    def test_sources_fetched_once_and_only_store_reads(self):
         _, _, transport = self.listing(env={"WAHA_CLI_PAGE_SIZE": "2"})
         routes = transport.routes()
         self.assertEqual(routes.count("sessions.me"), 1)

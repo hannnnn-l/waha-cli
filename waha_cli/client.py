@@ -1,8 +1,10 @@
 """The only network layer in this tool.
 
-Every request goes through allowlist.check_request() before a socket is
-opened. Requests are sequential, redirects are never followed, and no proxy is
-used (plain http.client to the configured origin; HTTPS certificates are verified).
+Two rules protect the API key, checked before a socket is opened: a request must be
+for the configured server's origin, and no path component may be "." or ".." after
+decoding (a reverse proxy in front of WAHA could resolve those into a different path).
+Requests are sequential, redirects are never followed, and no proxy is used (plain
+http.client; HTTPS certificates are verified).
 """
 
 import http.client
@@ -10,41 +12,78 @@ import json
 import os
 import tempfile
 import time
-from urllib.parse import quote, urlencode
+from dataclasses import dataclass
+from typing import Optional
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
-from . import __version__, allowlist
+from . import __version__
 
 RETRY_STATUSES = {429, 502, 503, 504}
 USER_AGENT = f"waha-cli/{__version__}"
 MAX_JSON_BYTES = 64 * 1024 * 1024
 
 
+class RefusedError(Exception):
+    def __init__(self, message):
+        super().__init__(f"refused: {message}")
+
+
 class HttpError(Exception):
-    def __init__(self, status, route_id, detail=""):
+    def __init__(self, status, path, detail=""):
         self.status = status
-        self.route_id = route_id
+        self.path = path
         self.detail = detail
-        super().__init__(f"WAHA returned HTTP {status} for {route_id}" + (f": {detail}" if detail else ""))
+        super().__init__(f"WAHA returned HTTP {status} for {path}" + (f": {detail}" if detail else ""))
 
 
 class NetworkError(Exception):
     pass
 
 
-class HttpTransport:
-    """Real transport. Receives only already-checked requests."""
+@dataclass(frozen=True)
+class Request:
+    scheme: str
+    host: str
+    port: Optional[int]
+    target: str  # path?query exactly as it goes on the wire
 
+    @property
+    def path(self):
+        return self.target.split("?", 1)[0]
+
+
+def _origin(url):
+    parts = urlsplit(url)
+    return parts.scheme, (parts.hostname or "").lower(), parts.port
+
+
+def check_url(url, base_url):
+    """The Request for `url`, or RefusedError if it's for another origin or has a '.'/'..' path component."""
+    try:
+        parts = urlsplit(url)
+        origin = _origin(url)
+    except ValueError:
+        raise RefusedError("invalid URL") from None
+    if origin != _origin(base_url):
+        raise RefusedError("not the configured server")
+    components = unquote(parts.path).replace("\\", "/").split("/")
+    if "." in components or ".." in components:
+        raise RefusedError(f"'.' or '..' in path {parts.path}")
+    return Request(parts.scheme, parts.hostname, parts.port, parts.path + ("?" + parts.query if parts.query else ""))
+
+
+class HttpTransport:
     def __init__(self, timeout):
         self.timeout = timeout
 
-    def open(self, checked, headers):
-        https = checked.scheme == "https"
+    def open(self, request, headers):
+        https = request.scheme == "https"
         connection = http.client.HTTPSConnection if https else http.client.HTTPConnection
         # Explicit default port: with port=None, http.client would parse a bare IPv6 host's last group as the port.
-        port = checked.port or (443 if https else 80)
-        conn = connection(checked.host, port, timeout=self.timeout)
+        port = request.port or (443 if https else 80)
+        conn = connection(request.host, port, timeout=self.timeout)
         try:
-            conn.request("GET", checked.target, headers=headers)
+            conn.request("GET", request.target, headers=headers)
             resp = conn.getresponse()
         except BaseException:
             conn.close()
@@ -66,14 +105,13 @@ class _Response:
         self._conn.close()
 
 
-class ReadOnlyClient:
+class Client:
     def __init__(self, config, redactor, transport=None, sleep=time.sleep):
         self.base_url = config.base_url
         self._key = config.api_key
         self.redactor = redactor
         self.transport = transport or HttpTransport(config.timeout)
         self._sleep = sleep  # only for the retry back-off
-        self.request_log = []  # (route_id, target) of requests actually sent
 
     # URL building -------------------------------------------------------
     def url(self, segments, query=None):
@@ -84,7 +122,7 @@ class ReadOnlyClient:
 
     # Requests -----------------------------------------------------------
     def get_json(self, segments, query=None):
-        resp, checked = self._send(self.url(segments, query))
+        resp, request = self._send(self.url(segments, query))
         chunks, size = [], 0
         try:
             while size <= MAX_JSON_BYTES:
@@ -97,16 +135,16 @@ class ReadOnlyClient:
             resp.close()
         body = b"".join(chunks)
         if len(body) > MAX_JSON_BYTES:
-            raise HttpError(resp.status, checked.route.id, "response too large")
+            raise HttpError(resp.status, request.path, "response too large")
         try:
             data = json.loads(body.decode("utf-8")) if body else None
         except (UnicodeDecodeError, ValueError):
-            raise HttpError(resp.status, checked.route.id, "response was not JSON") from None
+            raise HttpError(resp.status, request.path, "response was not JSON") from None
         return data
 
     def download_file(self, files_path, dest_path):
         """GET /api/files/<files_path> into dest_path, replacing any existing file. Returns bytes written."""
-        resp, _ = self._send(self.url(["api", "files", *files_path.split("/")]))
+        resp, _ = self._send(self.url(["api", "files", *files_path.split("/")]), accept="*/*")
         fd, tmp = tempfile.mkstemp(prefix=".waha-cli-", dir=os.path.dirname(os.path.abspath(dest_path)))
         written = 0
         try:
@@ -126,31 +164,25 @@ class ReadOnlyClient:
             resp.close()
         return written
 
-    def _send(self, url):
-        # Guard first: nothing below runs for a refused request.
-        checked = allowlist.check_request("GET", url, self.base_url)
-        headers = {
-            "X-Api-Key": self._key,
-            "Accept": "*/*" if checked.route.binary else "application/json",
-            "User-Agent": USER_AGENT,
-        }
+    def _send(self, url, accept="application/json"):
+        request = check_url(url, self.base_url)  # nothing below runs for a refused request
+        headers = {"X-Api-Key": self._key, "Accept": accept, "User-Agent": USER_AGENT}
         attempts = 2  # one retry on RETRY_STATUSES
         for attempt in range(attempts):
             try:
-                self.request_log.append((checked.route.id, checked.target))
-                resp = self.transport.open(checked, headers)
+                resp = self.transport.open(request, headers)
             except (OSError, http.client.HTTPException) as exc:
                 raise NetworkError(
-                    self.redactor.text(f"network error for {checked.route.id}: {type(exc).__name__}: {exc}")
+                    self.redactor.text(f"network error for {request.path}: {type(exc).__name__}: {exc}")
                 ) from None
             if 200 <= resp.status < 300:
-                return resp, checked
+                return resp, request
             if resp.status in RETRY_STATUSES and attempt + 1 < attempts:
                 resp.close()
                 self._sleep(2.0)
                 continue
             detail = self._error_detail(resp)
-            raise HttpError(resp.status, checked.route.id, self.redactor.text(detail))
+            raise HttpError(resp.status, request.path, self.redactor.text(detail))
         raise AssertionError("unreachable")
 
     @staticmethod

@@ -5,9 +5,9 @@ A read-only command-line client for a self-hosted [WAHA](https://waha.devlike.pr
 ## Guarantees
 
 - **Key in the keyring.** Server URLs live in `~/.config/waha-cli/config.json` (no secrets); the API key lives in the OS keyring (see [Keys](#keys)). If your WAHA can issue a key scoped to read actions, use that rather than the admin key. The key is sent only as the `X-Api-Key` header and scrubbed from all output.
-- **Client-side allowlist** (`waha_cli/allowlist.py`, printed by `waha-cli routes`). Only `GET` requests to the configured server's origin get through, and only on the listed routes with validated path and query parameters. Everything else is refused before a socket opens. There's no proxy, and redirects are never followed. Excluded on purpose: pairing/QR, screenshot, session control, presence, profile pictures, live WhatsApp lookups (`/lids/{lid}`, `/lids/pn/{pn}`, `check-exists`, `about`), capping/timelock fetches, keys/apps/environment/debug, and the legacy `GET /api/sendText`.
+- **Only implemented reads are sent.** There is no generic request command: the CLI calls only the WAHA read routes its commands need. Two rules are checked before a socket opens: the key goes only to the configured server's origin (never to another host, e.g. one named in `media.url`), and no path component may be `.` or `..` after decoding, so a reverse proxy in front of WAHA can't resolve a request into a different path. Redirects are never followed and no proxy is used. See [Not implemented on purpose](#not-implemented-on-purpose).
 - **Secrets redacted.** Besides the key: `user:password@` in URLs, session config secrets (proxy passwords, webhook URLs/HMAC keys/headers) and `mediaKey`.
-- **Nothing cached on disk.** Name and id lookups are loaded once per invocation from allowlisted store reads and kept in memory only.
+- **Nothing cached on disk.** Name and id lookups are loaded once per invocation from store reads and kept in memory only.
 
 ## Install
 
@@ -49,7 +49,6 @@ Environment variables: `WAHA_CLI_URL`, `WAHA_CLI_KEY`, `WAHA_CLI_CONFIG_DIR` (se
 
 | Command | What it reads |
 |---|---|
-| `routes` | the allowlist (no key, no network) |
 | `server add\|list\|use\|remove` / `auth login\|status\|logout` | local config and keyring (see [Keys](#keys)); `auth login`/`status` read the session status |
 | `version` / `status` | WAHA server version / uptime |
 | `sessions list [--all]` | sessions visible to the key |
@@ -76,8 +75,8 @@ JSON goes to stdout. Errors go to stderr as `{"error": {"message", "exitCode", .
 | Code | Meaning |
 |---|---|
 | 0 | ok |
-| 2 | usage / invalid id |
-| 3 | refused by the allowlist |
+| 2 | usage error |
+| 3 | refused: request not for the configured server, or a `.`/`..` path component |
 | 4 | WAHA HTTP error |
 | 5 | network error |
 | 6 | config problem (no server, no key, keyring unavailable, bad URL) |
@@ -183,13 +182,11 @@ WAHA_CLI_LIVE=1 uv run python -m unittest tests.test_live      # live smoke test
 
 The live test uses the default server and its stored key (add `--with keyrings.alt` after `uv run` if your keyringrc selects it). The offline suite runs against a synthetic GOWS-shaped store (`tests/fakes.py`: made-up ids, names and numbers) and an in-memory keyring. It covers:
 - server config, key resolution order, `auth login` storing a key only after WAHA accepts it, and keyring failures as exit 6;
-- refusal of non-allowlisted paths, other origins, non-GET methods and bad query params, before any transport call;
+- refusal of other origins and `.`/`..` path components (also percent-encoded or behind a backslash), before any transport call;
 - no `downloadMedia` parameter on any message request (listings, paging, `messages get`, `--save-media`, `attachment`);
 - media fields, `--save-media` and `attachment` saving via the `media.url` path on the configured server, with per-message errors that don't abort the listing;
 - redaction of secrets and the key;
 - name/phone enrichment, unknown chats, paging (pinned bound, de-duplication, equality with a single request) and group field mapping.
-
-When `/tmp/waha-openapi.json` exists, a consistency test also checks the allowlist against it.
 
 The live test only reads, with small limits and ranges of at most 14 days (older ranges would make WAHA fetch old media from the CDN). It runs `--save-media` into a temporary directory it deletes, and prints counts and field names only.
 
@@ -197,6 +194,19 @@ The live test only reads, with small limits and ranges of at most 14 days (older
 
 - `chats list` is built from stored messages: a chat appears once it has a stored message. Merged listings show a `@lid` chat under its `@c.us` id when the lid mapping is known.
 - Chats and groups reads go through GOWS's group cache, which refreshes the joined-groups list from WhatsApp at most once per 24 h when it's stale.
-- `/api/{session}/lids/{lid}` and `/lids/pn/{phone}` aren't allowlisted: they fall back to a live WhatsApp query for unknown ids. Use `lids list` (store only) instead.
+- `/api/{session}/lids/{lid}` and `/lids/pn/{phone}` aren't used: they fall back to a live WhatsApp query for unknown ids. `lids list` (store only) is used instead.
 - Groups can have no subject (`name` is empty). Their messages get `chatName: null`.
-- Live capping and timelock endpoints aren't allowlisted either. `me` and `sessions get` include the cached values.
+- Live capping and timelock endpoints aren't used either. `me` and `sessions get` include the cached values.
+
+## Not implemented on purpose
+
+These WAHA endpoints are GETs, and a read-scoped key may allow them, but they act on WhatsApp live or expose server secrets. Keep them out when adding commands:
+
+- `/api/{session}/auth/*`, `/api/screenshot`: pairing, QR, passkey, screenshot.
+- Legacy `GET /api/sendText` (sends a message) and `GET /api/checkNumberStatus`.
+- `/api/{session}/presence[/{chatId}]`: a per-chat GET subscribes to presence on WhatsApp.
+- `/api/{session}/chats/overview`, chat/group/contact/profile pictures, `/api/contacts/check-exists`, `/api/contacts/about`: live WhatsApp lookups.
+- `/api/{session}/lids/{lid}`, `/api/{session}/lids/pn/{pn}`: fall back to a live WhatsApp query.
+- `/api/sessions/{session}/capping`, `/timelock`: live fetches (cached values are in `me`).
+- Group join-info, invite codes and join requests; `/api/{session}/channels/*` (newsletter lookups hit WhatsApp).
+- `/api/keys`, `/api/apps*`, `/api/server/environment`, `/api/server/debug/*`, `/api/server/stop`.
