@@ -4,7 +4,8 @@ Two rules protect the API key, checked before a socket is opened: a request must
 for the configured server's origin, and no path component may be "." or ".." after
 decoding (a reverse proxy in front of WAHA could resolve those into a different path).
 Requests are sequential, redirects are never followed, and no proxy is used (plain
-http.client; HTTPS certificates are verified).
+http.client; HTTPS certificates are verified). Reads get one retry on 429/502/503/504;
+writes (sends, reactions) never do, because a retry could send twice.
 """
 
 import http.client
@@ -76,14 +77,14 @@ class HttpTransport:
     def __init__(self, timeout):
         self.timeout = timeout
 
-    def open(self, request, headers):
+    def open(self, request, headers, method="GET", body=None):
         https = request.scheme == "https"
         connection = http.client.HTTPSConnection if https else http.client.HTTPConnection
         # Explicit default port: with port=None, http.client would parse a bare IPv6 host's last group as the port.
         port = request.port or (443 if https else 80)
         conn = connection(request.host, port, timeout=self.timeout)
         try:
-            conn.request("GET", request.target, headers=headers)
+            conn.request(method, request.target, body=body, headers=headers)
             resp = conn.getresponse()
         except BaseException:
             conn.close()
@@ -122,7 +123,14 @@ class Client:
 
     # Requests -----------------------------------------------------------
     def get_json(self, segments, query=None):
-        resp, request = self._send(self.url(segments, query))
+        return self._read_json(*self._send(self.url(segments, query)))
+
+    def send_json(self, method, segments, body):
+        """POST/PUT a JSON body (bytes) and return the decoded response. Never retried."""
+        return self._read_json(*self._send(self.url(segments), method=method, body=body))
+
+    @staticmethod
+    def _read_json(resp, request):
         chunks, size = [], 0
         try:
             while size <= MAX_JSON_BYTES:
@@ -164,13 +172,15 @@ class Client:
             resp.close()
         return written
 
-    def _send(self, url, accept="application/json"):
+    def _send(self, url, accept="application/json", method="GET", body=None):
         request = check_url(url, self.base_url)  # nothing below runs for a refused request
         headers = {"X-Api-Key": self._key, "Accept": accept, "User-Agent": USER_AGENT}
-        attempts = 2  # one retry on RETRY_STATUSES
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        attempts = 2 if method == "GET" else 1  # reads: one retry on RETRY_STATUSES; writes: none
         for attempt in range(attempts):
             try:
-                resp = self.transport.open(request, headers)
+                resp = self.transport.open(request, headers, method=method, body=body)
             except (OSError, http.client.HTTPException) as exc:
                 raise NetworkError(
                     self.redactor.text(f"network error for {request.path}: {type(exc).__name__}: {exc}")

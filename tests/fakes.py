@@ -54,7 +54,13 @@ ROUTES = [(name, re.compile("^" + pattern.replace("{}", _SEG) + "$")) for name, 
     ("labels.chats", "/api/{}/labels/{}/chats"),
     ("lids.count", "/api/{}/lids/count"),
     ("lids.list", "/api/{}/lids"),
+    ("send.text", "/api/sendText"),
+    ("send.image", "/api/sendImage"),
+    ("send.video", "/api/sendVideo"),
+    ("send.file", "/api/sendFile"),
+    ("reaction", "/api/reaction"),
 )]
+WRITE_ROUTES = ("send.text", "send.image", "send.video", "send.file", "reaction")
 
 
 def route_name(path):
@@ -62,24 +68,32 @@ def route_name(path):
 
 
 class FakeTransport:
-    """handler(route_name, path, query) -> (status, body). The path is percent-decoded."""
+    """handler(route_name, path, query) -> (status, body). The path is percent-decoded.
+
+    Each call records the method and, for writes, the decoded JSON body ("json") and its size.
+    """
 
     def __init__(self, handler=None):
         self.handler = handler or (lambda route, path, query: (200, {}))
         self.calls = []
 
-    def open(self, request, headers):
+    def open(self, request, headers, method="GET", body=None):
         parts = urlsplit(request.target)
         path = unquote(parts.path)
         route = route_name(parts.path)
         query = dict(parse_qsl(parts.query, keep_blank_values=True))
         self.calls.append({"route": route, "target": request.target, "path": path, "query": query,
-                           "headers": dict(headers), "origin": (request.scheme, request.host, request.port)})
+                           "headers": dict(headers), "origin": (request.scheme, request.host, request.port),
+                           "method": method, "json": json.loads(body) if body is not None else None,
+                           "bodyBytes": len(body) if body is not None else 0})
         status, body = self.handler(route, path, query)
         return FakeResponse(status, body)
 
     def routes(self):
         return [c["route"] for c in self.calls]
+
+    def writes(self):
+        return [c for c in self.calls if c["method"] != "GET"]
 
 
 class FakeClock:
@@ -117,6 +131,7 @@ DAVE_PN, DAVE_LID = "61400000005@c.us", "90000000000005@lid"        # group memb
 ERIN_PN = "61400000006@c.us"                                         # saved contact, never messaged
 GROUP = "120363000000000001@g.us"
 QUIET_GROUP = "120363000000000009@g.us"                              # joined, no stored messages
+SENT_ID = f"true_{ALICE_LID}_3EB0SENT000000000001"
 
 
 def _swa(jid):
@@ -265,6 +280,8 @@ class FakeWaha:
         if route == "files.get":
             key = path[len("/api/files/"):]
             return (200, self.files[key]) if key in self.files else (404, {"message": "Not Found"})
+        if route in WRITE_ROUTES:  # like GOWS messageResponse(): the new message's id and payload
+            return 201, {"id": SENT_ID, "_data": {"conversation": "sent"}}
         raise AssertionError(f"unexpected route {route}")
 
     def _with_media(self, msg, query):

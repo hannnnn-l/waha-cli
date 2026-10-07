@@ -1,11 +1,12 @@
-# waha-cli: read-only WAHA CLI
+# waha-cli: WAHA command-line client
 
-A read-only command-line client for a self-hosted [WAHA](https://waha.devlike.pro/) (WhatsApp HTTP API). It reads messages, chats, contacts, groups, labels, session info and attachments. It can't send, mark anything as read, react, control sessions, change settings or delete. Python 3.10+, one dependency (`keyring`). Developed against WAHA 2026.8.2 with the GOWS engine; other engines are untested.
+A command-line client for a self-hosted [WAHA](https://waha.devlike.pro/) (WhatsApp HTTP API). It reads messages, chats, contacts, groups, labels, session info and attachments, sends text messages, images, videos and files (optionally as a quoted reply), and reacts to messages with emoji. It can't mark anything as read, control sessions, change settings, manage groups or delete. Python 3.10+, one dependency (`keyring`). Developed against WAHA 2026.8.2 and 2026.9.2 with the GOWS engine; other engines are untested.
 
 ## Guarantees
 
-- **Key in the keyring.** Server URLs live in `~/.config/waha-cli/config.json` (no secrets); the API key lives in the OS keyring (see [Keys](#keys)). If your WAHA can issue a key scoped to read actions, use that rather than the admin key. The key is sent only as the `X-Api-Key` header and scrubbed from all output.
-- **Only implemented reads are sent.** There is no generic request command: the CLI calls only the WAHA read routes its commands need. Two rules are checked before a socket opens: the key goes only to the configured server's origin (never to another host, e.g. one named in `media.url`), and no path component may be `.` or `..` after decoding, so a reverse proxy in front of WAHA can't resolve a request into a different path. Redirects are never followed and no proxy is used. See [Not implemented on purpose](#not-implemented-on-purpose).
+- **Key in the keyring.** Server URLs live in `~/.config/waha-cli/config.json` (no secrets); the API key lives in the OS keyring (see [Keys](#keys)). Use a key scoped to the session's `read` actions, plus `send` if you want to send or react, rather than the admin key; with a read-only key, sends and reactions get 403. The key is sent only as the `X-Api-Key` header and scrubbed from all output.
+- **Only implemented routes are called.** There is no generic request command: the CLI calls only the WAHA read routes its commands need, plus `POST /api/sendText`, `/api/sendImage`, `/api/sendVideo`, `/api/sendFile` and `PUT /api/reaction`. Two rules are checked before a socket opens: the key goes only to the configured server's origin (never to another host, e.g. one named in `media.url`), and no path component may be `.` or `..` after decoding, so a reverse proxy in front of WAHA can't resolve a request into a different path. Redirects are never followed and no proxy is used. See [Not implemented on purpose](#not-implemented-on-purpose).
+- **Sends are checked and never retried.** A message goes only to a chat that exists in WAHA's store unless `--new-chat` is given, a quoted or reacted-to message must exist (in that chat), and a failed send is not repeated. See [Sending](#sending).
 - **Secrets redacted.** Besides the key: `user:password@` in URLs, session config secrets (proxy passwords, webhook URLs/HMAC keys/headers) and `mediaKey`.
 - **Nothing cached on disk.** Name and id lookups are loaded once per invocation from store reads and kept in memory only.
 
@@ -57,6 +58,8 @@ Environment variables: `WAHA_CLI_URL`, `WAHA_CLI_KEY`, `WAHA_CLI_CONFIG_DIR` (se
 | `chats list [PAGING --sort-by conversationTimestamp\|id\|name --sort-order --no-merge]` | chats |
 | `messages list CHAT_ID\|all [PAGING --sort-order --since T --until T --from-me\|--not-from-me --ack STATUS --no-merge --no-names --save-media DIR]` | messages in one chat or across all chats |
 | `messages get MESSAGE_ID [--chat CHAT_ID] [--no-merge] [--no-names]` | one message |
+| `messages send CHAT_ID [TEXT\|-] [--file PATH [--as-file]] [--reply-to MESSAGE_ID] [--new-chat]` | sends text, or a file with an optional caption (see [Sending](#sending)) |
+| `messages react MESSAGE_ID EMOJI [--chat CHAT_ID]` | reacts to a message; `''` removes your reaction |
 | `contacts list [PAGING --sort-by id\|name --sort-order]` / `contacts get ID` | contacts from WAHA's store |
 | `groups list [PAGING --sort-by id\|subject --sort-order --exclude-participants]` | groups |
 | `groups count` / `groups get GROUP_ID` / `groups participants GROUP_ID` | group details |
@@ -75,14 +78,14 @@ JSON goes to stdout. Errors go to stderr as `{"error": {"message", "exitCode", .
 | Code | Meaning |
 |---|---|
 | 0 | ok |
-| 2 | usage error |
+| 2 | usage error (also: nothing to send, file too large) |
 | 3 | refused: request not for the configured server, or a `.`/`..` path component |
-| 4 | WAHA HTTP error |
-| 5 | network error |
+| 4 | WAHA HTTP error (a 403 on a send or reaction means the key has no `send` scope) |
+| 5 | network error (on a send or reaction, it may still have gone through) |
 | 6 | config problem (no server, no key, keyring unavailable, bad URL) |
 | 7 | attachment unavailable |
-| 8 | local I/O error |
-| 9 | unknown chat, or the message isn't in the `--chat` given |
+| 8 | local I/O error (also: `--file` unreadable) |
+| 9 | unknown chat (also as a send target without `--new-chat`), or the message isn't in the chat given |
 
 ## Names
 
@@ -113,7 +116,26 @@ With `-H`, message lines show `[chat name]  sender` instead of raw ids:
 
 `messages list CHAT` exits 9 with `{"error": {"message": "unknown chat: ...", "chatId": ...}}` when the listing is empty and the chat doesn't exist in WAHA's store. A chat exists if `chats list` has it (under either its `@c.us` or `@lid` form, using the lid mapping), or if it's a joined group. A real chat with nothing in the window returns `[]` with exit 0. A saved contact you have no stored messages with counts as unknown, and the error says `"knownContact": true`. `all` is never checked, and a listing that returned messages needs no check.
 
-With `--chat`, `messages get` and `attachment` check the message's own chat against the one given (WAHA itself ignores the chat in the path). They exit 9 if the chat is unknown or the message belongs to another chat, before any file is saved.
+With `--chat`, `messages get`, `attachment` and `messages react` check the message's own chat against the one given (WAHA itself ignores the chat in the path). They exit 9 if the chat is unknown or the message belongs to another chat, before any file is saved or any reaction sent.
+
+## Sending
+
+```bash
+waha-cli messages send 61400000002@c.us "see you at 10"
+printf 'line 1\nline 2\n' | waha-cli messages send 120363000000000001@g.us -
+waha-cli messages send +61400000002 "here it is" --file ~/report.pdf --reply-to false_90000000000002@lid_AAA0000000000001
+waha-cli messages react false_90000000000002@lid_AAA0000000000001 👍
+```
+
+- **Target.** `CHAT_ID` is a chat id (`@c.us`, `@lid`, `@g.us`) or a phone number (`+61400000002` or digits, sent as `<digits>@c.us`). Before sending, the chat must exist in WAHA's store as defined in [Unknown chats](#unknown-chats): a listed chat under either id form, or a joined group. Otherwise the command exits 9 and sends nothing, so a mistyped number doesn't reach a stranger. `--new-chat` skips the check to start a chat with someone you haven't messaged (a saved contact without stored messages counts as new; the error says `"knownContact": true`).
+- **Text.** `TEXT` is the message, or the caption with `--file`; `-` reads it from stdin, so multi-line text needs no shell quoting. Links get WhatsApp's preview (WAHA's default).
+- **Files.** `--file PATH` sends a local file, base64-encoded in the request: JPEG and PNG as an image (WhatsApp recompresses it), MP4 as a video, anything else as a document with its file name. `--as-file` sends an image or video as a document instead, in original quality. The type comes from the file extension; an unknown one is left for the engine to detect. WAHA accepts request bodies up to 50 MB, so a file can be about 37 MB; larger ones exit 2 before any request.
+- **Quoted reply.** `--reply-to MESSAGE_ID` (serialized, or raw from the same chat) quotes that message. It is fetched first and must be in the target chat (exit 9 otherwise).
+- **Reactions.** `messages react MESSAGE_ID EMOJI` fetches the message first (a raw id needs `--chat`), then reacts with its serialized id; `''` removes your reaction. A missing message fails instead of reacting.
+- **No retries.** Reads retry once on 429/502/503/504; sends and reactions never do, because a retry could deliver twice. If the connection fails or times out after the request went out, the error says the message may have been sent: check with `messages list CHAT --from-me --since 10m` before trying again.
+- **Output.** `{"id", "chatId", "type"}` (`type` is `text`, `image`, `video` or `file`; plus `replyTo` when quoting) for a send, `{"messageId", "chatId", "reaction"}` for a reaction. `--raw` prints WAHA's response instead.
+
+The CLI doesn't limit how often you send. WhatsApp bans numbers that send in bulk or to many strangers, so keep sends occasional and to people you talk to.
 
 ## Paging
 
@@ -186,9 +208,10 @@ GitHub Actions (`.github/workflows/tests.yml`) runs the offline suite and a pack
 - no `downloadMedia` parameter on any message request (listings, paging, `messages get`, `--save-media`, `attachment`);
 - media fields, `--save-media` and `attachment` saving via the `media.url` path on the configured server, with per-message errors that don't abort the listing;
 - redaction of secrets and the key;
-- name/phone enrichment, unknown chats, paging (pinned bound, de-duplication, equality with a single request) and group field mapping.
+- name/phone enrichment, unknown chats, paging (pinned bound, de-duplication, equality with a single request) and group field mapping;
+- sending: request bodies for text, stdin, images, videos, documents and `--as-file`, phone-number targets, the existence check and `--new-chat`, `--reply-to` resolution and its chat check, the size limit and unreadable files (both before any request), reactions by serialized and raw id, no retries on writes, the 403 and network-error messages, and the key never appearing in a body.
 
-The live test only reads, with small limits and ranges of at most 14 days (older ranges would make WAHA fetch old media from the CDN). It runs `--save-media` into a temporary directory it deletes, and prints counts and field names only.
+The live test only reads, with small limits and ranges of at most 14 days (older ranges would make WAHA fetch old media from the CDN). It runs `--save-media` into a temporary directory it deletes, and prints counts and field names only. It never sends; try sending against a chat with yourself.
 
 ## WAHA-internal behaviour worth knowing
 
@@ -199,6 +222,8 @@ The live test only reads, with small limits and ranges of at most 14 days (older
 - Live capping and timelock endpoints aren't used either. `me` and `sessions get` include the cached values.
 
 ## Not implemented on purpose
+
+A key with the `send` scope can do much more than these commands: WAHA describes the scope as sending messages and managing groups, labels, channels, contacts and the profile. The CLI implements only text, image, video and document sends and reactions. Read receipts (`sendSeen`), typing indicators, forwarding, polls, locations, contact cards, stars, editing or deleting messages and every management route stay out.
 
 These WAHA endpoints are GETs, and a read-scoped key may allow them, but they act on WhatsApp live or expose server secrets. Keep them out when adding commands:
 

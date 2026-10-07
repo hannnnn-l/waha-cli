@@ -1,8 +1,10 @@
-"""waha-cli: read-only command-line access to a self-hosted WAHA."""
+"""waha-cli: command-line access to a self-hosted WAHA: reads, sends and reactions."""
 
 import argparse
+import base64
 import getpass
 import json
+import mimetypes
 import os
 import re
 import sys
@@ -19,6 +21,12 @@ from .timeparse import TimeParseError, parse_time
 
 EXIT_REFUSED, EXIT_HTTP, EXIT_NETWORK, EXIT_CONFIG, EXIT_MEDIA, EXIT_IO, EXIT_USAGE = 3, 4, 5, 6, 7, 8, 2
 EXIT_NOT_FOUND = 9
+
+# WAHA parses JSON request bodies up to 50 MB (express json limit '50mb'); a file goes in base64.
+MAX_BODY_BYTES = 50 * 1024 * 1024
+# Sent as WhatsApp images / videos; any other type, or --as-file, goes as a document.
+IMAGE_TYPES = ("image/jpeg", "image/png")
+VIDEO_TYPES = ("video/mp4",)
 
 
 class CliError(Exception):
@@ -53,9 +61,9 @@ def _session(args):
     return args.session
 
 
-def _resolve_chat(args):
-    """Chat id from --chat or from a serialized message id."""
-    chat = getattr(args, "chat", None) or media.chat_id_from_message_id(args.message_id)
+def _resolve_chat(message_id, chat):
+    """Chat id from an explicit chat or from a serialized message id."""
+    chat = chat or media.chat_id_from_message_id(message_id)
     if not chat:
         raise CliError("a raw message id needs --chat CHAT_ID", EXIT_USAGE)
     return chat
@@ -157,19 +165,19 @@ def _require_known_chat(ctx, session, chat, args):
                     "equivalentIds": sorted(directory.equivalents(chat) - {normalize_jid(chat)})})
 
 
-def _fetch_in_chat(ctx, session, chat, args):
-    """Fetch a message; with --chat, check the chat exists and holds this message.
+def _fetch_in_chat(ctx, session, message_id, chat, args):
+    """Fetch a message; with `chat` given, check the chat exists and holds this message.
 
     WAHA looks messages up by raw id only and ignores the chat in the path, so the
-    check is done here, from store reads, before any file is saved.
+    check is done here, from store reads, before any file is saved or anything is sent.
     """
     try:
-        msg = fetch_message(ctx, session, chat, args.message_id, args)
+        msg = fetch_message(ctx, session, _resolve_chat(message_id, chat), message_id, args)
     except HttpError:
-        if args.chat and not ctx.directory(session).chat_known(chat):
+        if chat and not ctx.directory(session).chat_known(chat):
             raise _unknown_chat(ctx, session, chat) from None
         raise
-    if args.chat:
+    if chat:
         actual = _message_chat(msg)
         directory = ctx.directory(session)
         if not (actual and directory.same_chat(actual, chat)):
@@ -391,8 +399,108 @@ def cmd_messages_list(ctx, args):
 
 def cmd_messages_get(ctx, args):
     session = _session(args)
-    msg = _fetch_in_chat(ctx, session, _resolve_chat(args), args)
+    msg = _fetch_in_chat(ctx, session, args.message_id, args.chat, args)
     return _prepare_messages(ctx, session, msg, args), "messages"
+
+
+def _chat_arg(value):
+    """A phone number (digits, optional leading +) becomes <digits>@c.us; ids pass through."""
+    digits = value[1:] if value.startswith("+") else value
+    return f"{digits}@c.us" if digits.isdigit() else value
+
+
+def _message_text(ctx, args):
+    if args.text == "-":
+        return ctx.stdin.read()
+    return args.text or ""
+
+
+def _file_payload(args):
+    """(route, file) for --file: JPEG/PNG -> sendImage, MP4 -> sendVideo, anything else -> sendFile."""
+    path = args.file
+    try:
+        with open(path, "rb") as f:
+            content = f.read()
+    except OSError as exc:
+        raise CliError(f"cannot read {path}: {exc.strerror or exc}", EXIT_IO) from None
+    mimetype = mimetypes.guess_type(path)[0]
+    file = {"filename": os.path.basename(path), "data": base64.b64encode(content).decode("ascii")}
+    if mimetype:  # unknown types go without one; the engine detects it from the content
+        file["mimetype"] = mimetype
+    if not args.as_file and mimetype in IMAGE_TYPES:
+        return "sendImage", file
+    if not args.as_file and mimetype in VIDEO_TYPES:
+        return "sendVideo", file
+    return "sendFile", file
+
+
+def _json_body(payload):
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if len(body) > MAX_BODY_BYTES:
+        raise CliError(f"too large: WAHA accepts request bodies up to {MAX_BODY_BYTES // (1024 * 1024)} MB, "
+                       "which with base64 is a file of about 37 MB", EXIT_USAGE, bodyBytes=len(body))
+    return body
+
+
+def _write(ctx, method, segments, body):
+    """A sending request. 403 means the key lacks the send scope; a network error leaves the outcome unknown."""
+    try:
+        return ctx.client.send_json(method, segments, body)
+    except HttpError as exc:
+        if exc.status == 403:
+            raise CliError("WAHA refused the request (403): this API key has no send scope", EXIT_HTTP,
+                           status=exc.status, path=exc.path) from None
+        raise
+    except NetworkError as exc:
+        raise NetworkError(f"{exc}; the request may have reached WAHA, so check whether it was sent "
+                           "(e.g. `messages list CHAT --from-me --since 10m`) before trying again") from None
+
+
+def cmd_messages_send(ctx, args):
+    """Send text, or a file with an optional caption, to a chat that exists unless --new-chat."""
+    session = _session(args)
+    chat = _chat_arg(args.chat_id)
+    if args.as_file and not args.file:
+        raise CliError("--as-file needs --file", EXIT_USAGE)
+    text = _message_text(ctx, args)
+    if not args.file and not text.strip():
+        raise CliError("nothing to send: give TEXT ('-' reads stdin) or --file", EXIT_USAGE)
+    payload = {"session": session, "chatId": chat}
+    if args.file:
+        route, payload["file"] = _file_payload(args)
+        payload["caption"] = text
+    else:
+        route, payload["text"] = "sendText", text
+    body = _json_body(payload)  # size check before any request
+    if not args.new_chat and not ctx.directory(session).chat_known(chat):
+        error = _unknown_chat(ctx, session, chat)
+        raise CliError(f"{error}; use --new-chat to start a new chat", error.code, **error.extra)
+    if args.reply_to:
+        quoted = _fetch_in_chat(ctx, session, args.reply_to, chat, args)
+        payload["reply_to"] = quoted.get("id") or args.reply_to
+        body = _json_body(payload)
+    sent = _write(ctx, "POST", ["api", route], body)
+    if args.raw:
+        return sent, None
+    result = {"id": sent.get("id") if isinstance(sent, dict) else None, "chatId": chat,
+              "type": {"sendText": "text", "sendImage": "image", "sendVideo": "video", "sendFile": "file"}[route]}
+    if args.reply_to:
+        result["replyTo"] = payload["reply_to"]
+    return result, None
+
+
+def cmd_messages_react(ctx, args):
+    """React to a message; the message is fetched first, so a wrong id fails instead of reacting."""
+    session = _session(args)
+    msg = _fetch_in_chat(ctx, session, args.message_id, args.chat, args)
+    mid = msg.get("id") if isinstance(msg, dict) else None
+    if not mid:
+        raise CliError("WAHA returned the message without an id", EXIT_HTTP, messageId=args.message_id)
+    body = _json_body({"session": session, "messageId": mid, "reaction": args.emoji})
+    sent = _write(ctx, "PUT", ["api", "reaction"], body)
+    if args.raw:
+        return sent, None
+    return {"messageId": mid, "chatId": _message_chat(msg), "reaction": args.emoji}, None
 
 
 def cmd_contacts_list(ctx, args):
@@ -491,9 +599,9 @@ def cmd_lids_count(ctx, args):
 
 def cmd_attachment(ctx, args):
     session = _session(args)
-    chat = _resolve_chat(args)
+    chat = _resolve_chat(args.message_id, args.chat)
     _make_dir(args.output if args.output.endswith(os.sep) else os.path.dirname(os.path.abspath(args.output)))
-    msg = _fetch_in_chat(ctx, session, chat, args)
+    msg = _fetch_in_chat(ctx, session, args.message_id, args.chat, args)
     if not isinstance(msg, dict) or not msg.get("hasMedia"):
         raise CliError("message has no media", EXIT_MEDIA, messageId=args.message_id)
     saved = _save_media(ctx, msg, args.output)
@@ -508,7 +616,8 @@ def cmd_attachment(ctx, args):
 def build_parser():
     p = argparse.ArgumentParser(
         prog="waha-cli",
-        description="Read-only access to a self-hosted WAHA (WhatsApp HTTP API). JSON output by default.",
+        description="Command-line client for a self-hosted WAHA (WhatsApp HTTP API): reads chats and messages, "
+                    "sends text, images and files, and reacts with emoji. JSON output by default.",
     )
     p.add_argument("--version", action="version", version=f"waha-cli {__version__}",
                    help="print this CLI's version (`version` prints the WAHA server's)")
@@ -569,7 +678,7 @@ def build_parser():
 
     sessions = sub.add_parser("sessions", help="sessions").add_subparsers(dest="sub", metavar="SUBCOMMAND")
     sessions.required = True
-    sp = add(sessions, "list", cmd_sessions_list, "sessions visible to the read-only key")
+    sp = add(sessions, "list", cmd_sessions_list, "sessions visible to the key")
     sp.add_argument("--all", action="store_true", help="include STOPPED sessions")
     sp = add(sessions, "get", cmd_sessions_get, "session status, config (secrets redacted) and engine info")
     sp.add_argument("name", nargs="?", help="session name (default: --session)")
@@ -603,8 +712,27 @@ def build_parser():
     sp.add_argument("message_id", help="serialized id (true_123@c.us_3EB0...) or raw id with --chat")
     sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids (checked against the message)")
     message_opts(sp)
+    sp = add(msgs, "send", cmd_messages_send,
+             "send a text message, or an image, video or file with an optional caption")
+    sp.add_argument("chat_id", help="chat id (123@c.us, 123@lid, 123-456@g.us) or a phone number (+61...)")
+    sp.add_argument("text", nargs="?", default=None,
+                    help="the message text, or the caption with --file; '-' reads it from stdin")
+    sp.add_argument("--file", metavar="PATH", default=None,
+                    help="send this file: JPEG/PNG as an image, MP4 as a video, anything else as a document "
+                         "(up to about 37 MB)")
+    sp.add_argument("--as-file", action="store_true", help="send an image or video as a document (original quality)")
+    sp.add_argument("--reply-to", metavar="MESSAGE_ID", default=None,
+                    help="quote this message: serialized id, or raw id; it must be in this chat")
+    sp.add_argument("--new-chat", action="store_true",
+                    help="allow a chat that has no stored messages (otherwise refused with exit 9)")
+    sp.set_defaults(no_merge=False)
+    sp = add(msgs, "react", cmd_messages_react, "react to a message with an emoji ('' removes your reaction)")
+    sp.add_argument("message_id", help="serialized id (true_123@c.us_3EB0...) or raw id with --chat")
+    sp.add_argument("emoji", help="the reaction, e.g. 👍; '' removes it")
+    sp.add_argument("--chat", default=None, help="chat id; needed only for raw message ids (checked against the message)")
+    sp.set_defaults(no_merge=False)
 
-    contacts = sub.add_parser("contacts", help="contacts").add_subparsers(dest="sub", metavar="SUBCOMMAND")
+    contacts =sub.add_parser("contacts", help="contacts").add_subparsers(dest="sub", metavar="SUBCOMMAND")
     contacts.required = True
     sp = add(contacts, "list", cmd_contacts_list, "list contacts")
     paging_opts(sp, 50)
@@ -650,12 +778,13 @@ def build_parser():
 
 # ------------------------------------------------------------------- main
 class Context:
-    def __init__(self, client, redactor, stderr, page_size=DEFAULT_PAGE_SIZE, now=time.time):
+    def __init__(self, client, redactor, stderr, page_size=DEFAULT_PAGE_SIZE, now=time.time, stdin=None):
         self.client = client
         self._redactor = redactor
         self._stderr = stderr
         self.page_size = page_size
         self.now = now
+        self.stdin = stdin or sys.stdin
         self._directories = {}
 
     def notice(self, payload):
@@ -708,6 +837,7 @@ def _render(data, kind, args):
 def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=None, sleep=None, now=None):
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
+    stdin = stdin or sys.stdin
     env = os.environ if env is None else env
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -724,9 +854,9 @@ def main(argv=None, env=None, transport=None, stdout=None, stderr=None, stdin=No
         config = cfg.build_config(url, key, env)
         redactor = Redactor(secrets=[config.api_key])
         client = Client(config, redactor, transport=transport, **({"sleep": sleep} if sleep else {}))
-        return Context(client, redactor, stderr, page_size=config.page_size, now=now or time.time)
+        return Context(client, redactor, stderr, page_size=config.page_size, now=now or time.time, stdin=stdin)
 
-    rt = SimpleNamespace(env=env, stdin=stdin or sys.stdin, stderr=stderr, connect=connect, exit_code=0,
+    rt = SimpleNamespace(env=env, stdin=stdin, stderr=stderr, connect=connect, exit_code=0,
                          notice=lambda payload: print(json.dumps(payload), file=stderr))
     try:
         if getattr(args, "local", False):

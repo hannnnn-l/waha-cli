@@ -70,7 +70,7 @@ class TransportTests(unittest.TestCase):
             def __init__(self, host, port, timeout):
                 opened.append((type(self).__name__, host, port))
 
-            def request(self, method, target, headers):
+            def request(self, method, target, body=None, headers=None):
                 raise OSError("stop before the network")
 
             def close(self):
@@ -91,6 +91,36 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(opened, [("HTTPSConnection", "waha.example.test", 443),
                                   ("HTTPConnection", "fd00::1", 80),
                                   ("HTTPConnection", "127.0.0.1", 3001)])
+
+
+class RetryTests(unittest.TestCase):
+    def test_reads_retry_once_writes_never(self):
+        for status in (429, 502, 503, 504):
+            with self.subTest(status):
+                client, transport = make_client()
+                transport.handler = lambda route, path, query: (status, {"message": "busy"})
+                with self.assertRaises(client_module.HttpError):
+                    client.get_json(["api", "server", "version"])
+                self.assertEqual(len(transport.calls), 2)
+                client, transport = make_client()
+                transport.handler = lambda route, path, query: (status, {"message": "busy"})
+                with self.assertRaises(client_module.HttpError):
+                    client.send_json("POST", ["api", "sendText"], b'{"text": "hi"}')
+                self.assertEqual([c["method"] for c in transport.calls], ["POST"])
+
+    def test_write_sends_json_with_the_key_header(self):
+        client, transport = make_client()
+        client.send_json("PUT", ["api", "reaction"], b'{"reaction": "x"}')
+        call = transport.calls[0]
+        self.assertEqual((call["method"], call["target"], call["json"]), ("PUT", "/api/reaction", {"reaction": "x"}))
+        self.assertEqual(call["headers"]["Content-Type"], "application/json")
+        self.assertEqual(call["headers"]["X-Api-Key"], TEST_KEY)
+
+    def test_writes_follow_the_same_request_rules(self):
+        client, transport = make_client()
+        with self.assertRaises(RefusedError):
+            client.send_json("POST", ["api", "..", "keys"], b"{}")
+        self.assertEqual(transport.calls, [])
 
 
 if __name__ == "__main__":
