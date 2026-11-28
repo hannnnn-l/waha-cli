@@ -98,7 +98,7 @@ def _keyring_call(func, *args):
         raise
     except (keyring.errors.KeyringError, ImportError) as exc:
         # ImportError: keyringrc.cfg names a backend (e.g. keyrings.alt) that isn't installed with this tool.
-        raise ConfigError(f"keyring unavailable ({type(exc).__name__}: {exc}); see README 'Keys'") from None
+        raise ConfigError(f"keyring unavailable ({type(exc).__name__}: {exc}); see README 'Servers without a desktop keyring'") from None
 
 
 def get_key(server, env):

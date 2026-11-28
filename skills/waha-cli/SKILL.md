@@ -6,7 +6,7 @@ metadata: {"openclaw": {"requires": {"bins": ["waha-cli"]}}}
 
 # waha-cli
 
-`waha-cli` reads a WhatsApp account through a self-hosted WAHA server and can send text, images, videos and files and react with emoji. It cannot mark messages read, delete, edit, forward, or manage groups or sessions. Output is JSON on stdout; errors and progress notes are JSON lines on stderr. The full reference is `README.md` in the repository this skill lives in; read it when a step below is not enough.
+`waha-cli` reads a WhatsApp account through a self-hosted WAHA server and can send text, images, videos and files and react with emoji. It cannot mark messages read, delete, edit, forward, or manage groups or sessions. Output is JSON on stdout; errors and progress notes are JSON lines on stderr. The full reference is `README.md` and `docs/reference.md` in the repository this skill lives in; read them when a step below is not enough.
 
 ## Check the connection first
 
